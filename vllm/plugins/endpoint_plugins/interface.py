@@ -347,8 +347,8 @@ class _PluginLifecycle:
             is then started and the caller must stop it.
 
         Raises:
-            The exception raised by `start`, or `asyncio.CancelledError` if
-            `start` or the caller was cancelled.
+            asyncio.CancelledError: If `start` or the caller was cancelled.
+            Exception: The exception that `start` raised.
 
         """
         caller_cancelled = False
@@ -455,7 +455,11 @@ async def start_endpoint_plugins(state: State) -> None:
             state.endpoint_plugin_starting = None
         started.append(plugin)
         lifecycles.append(lifecycle)
-        if caller_cancelled:
+        # Shutdown can cancel startup after `start` returns but before this
+        # task resumes, when `cancel_start` no longer cancels anything.
+        if caller_cancelled or getattr(
+            state, "endpoint_plugin_startup_cancelled", False
+        ):
             raise asyncio.CancelledError
 
 
