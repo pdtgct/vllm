@@ -262,6 +262,7 @@ async def serve_http(
     server = NoSignalServer(config, peer_loads=peer_loads)
     server.cancel_startup = partial(cancel_endpoint_plugin_startup, app.state)
     app.state.server = server
+    app.state.draining = False
 
     loop = asyncio.get_running_loop()
 
@@ -321,6 +322,7 @@ async def serve_http(
     async def handle_shutdown() -> None:
         nonlocal engine_stopped
         await shutdown_event.wait()
+        app.state.draining = True
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
