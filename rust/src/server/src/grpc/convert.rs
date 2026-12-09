@@ -1094,6 +1094,19 @@ mod tests {
         assert_eq!(info.stop_reason, Some(PbStopReason::EosTokenId(151643)));
     }
 
+    // @spec PSTATE-REPORT-017
+    /// An input-driven model's row ends in an ordinary token, which the EOS
+    /// recovery above would misreport as the EOS id.
+    #[test]
+    fn input_complete_reports_stop_without_a_stop_reason() {
+        let fin = finished(FinishReason::InputComplete);
+
+        let info = to_finish_info(&fin, &[1, 2, 3]).expect("finish info");
+
+        assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
+        assert_eq!(info.stop_reason, None);
+    }
+
     #[test]
     fn eos_stop_with_empty_token_ids_leaves_stop_reason_unset() {
         let fin = finished(FinishReason::Stop(None));

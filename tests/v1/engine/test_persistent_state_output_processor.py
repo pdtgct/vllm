@@ -4,9 +4,12 @@
 
 A state request's history is replaced, not appended, on each update; a state
 stream ends only on a core output marked terminal; and the output processor sets
-no bound of its own on pending inputs or undelivered turns.
+no bound of its own on pending inputs or undelivered turns. An input-driven
+stream's completion reports end its inputs as turn ends do, and its collector
+delivers them before the stream's end.
 """
 
+import asyncio
 from collections import deque
 
 import numpy as np
@@ -21,7 +24,8 @@ from tokenizers import (
 )
 from transformers import TokenizersBackend
 
-from vllm.outputs import STREAM_FINISHED
+from vllm.exceptions import VLLMValidationError
+from vllm.outputs import STREAM_FINISHED, RequestError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -34,17 +38,40 @@ from vllm.v1.engine.detokenizer import (
 )
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
+    RequestOutputCollector,
     StreamingInputOutputCollector,
 )
+from vllm.v1.metrics.stats import IterationStats
 from vllm.v1.outputs import LogprobsLists
 
 MAX_PENDING = 8
 """The default `max_pending_stream_inputs`."""
 
 
-def _processor(tokenizer=None, persistent_state: bool = True) -> OutputProcessor:
+STREAM_MODES = ["turn", "input_driven"]
+"""The values of `ModelConfig.persistent_state_stream_mode`."""
+
+
+def _mode(stream_mode: str) -> dict[str, str]:
+    """The keyword through which `AsyncLLM` passes the model's
+    `persistent_state_stream_mode` to the output processor and to each
+    stream's collector; both default to the turn mode."""
+    if stream_mode == "turn":
+        return {}
+    return {"persistent_state_stream_mode": stream_mode}
+
+
+def _processor(
+    tokenizer=None,
+    persistent_state: bool = True,
+    stream_mode: str = "turn",
+    log_stats: bool = False,
+) -> OutputProcessor:
     return OutputProcessor(
-        tokenizer, log_stats=False, persistent_state=persistent_state
+        tokenizer,
+        log_stats=log_stats,
+        persistent_state=persistent_state,
+        **_mode(stream_mode),
     )
 
 
@@ -53,6 +80,7 @@ def _input(
     prompt_token_ids: list[int],
     *,
     resumable: bool = True,
+    arrival_time: float = 0,
     **sampling_kwargs,
 ) -> EngineCoreRequest:
     sampling_kwargs.setdefault("detokenize", False)
@@ -65,7 +93,7 @@ def _input(
             output_kind=RequestOutputKind.DELTA, **sampling_kwargs
         ),
         pooling_params=None,
-        arrival_time=0,
+        arrival_time=arrival_time,
         lora_request=None,
         cache_salt=None,
         data_parallel_rank=None,
@@ -78,16 +106,25 @@ def _open(
     request_id: str = "s",
     prompt_token_ids: list[int] | None = None,
     prompt: str | None = None,
+    *,
+    stream_mode: str = "turn",
     **sampling_kwargs,
 ) -> StreamingInputOutputCollector:
-    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, request_id)
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, request_id, **_mode(stream_mode)
+    )
     request = _input(request_id, prompt_token_ids or [1, 2, 3], **sampling_kwargs)
     processor.add_request(request, prompt, queue=queue)
     return queue
 
 
-def _queue_input(processor: OutputProcessor, token_ids: list[int], prompt=None):
-    processor.add_request(_input("s", token_ids), prompt)
+def _queue_input(
+    processor: OutputProcessor,
+    token_ids: list[int],
+    prompt=None,
+    arrival_time: float = 0,
+):
+    processor.add_request(_input("s", token_ids, arrival_time=arrival_time), prompt)
 
 
 def _turn_end(
@@ -125,11 +162,31 @@ def _close(processor: OutputProcessor) -> None:
     processor.add_request(_input("s", [0], resumable=False), None)
 
 
-def _admit(processor: OutputProcessor) -> StreamingInputOutputCollector:
+def _admit(
+    processor: OutputProcessor, stream_mode: str = "turn"
+) -> StreamingInputOutputCollector:
     """An admitted stream: its opening request carries no prompt."""
-    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "s")
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, "s", **_mode(stream_mode)
+    )
     processor.add_request(_input("s", []), None, queue=queue)
     return queue
+
+
+def _report(processor: OutputProcessor, token_ids: list[int], **process_kwargs):
+    """Process one completion report of the input-driven stream "s"."""
+    return processor.process_outputs(
+        [EngineCoreOutput("s", token_ids, finish_reason=FinishReason.INPUT_COMPLETE)],
+        **process_kwargs,
+    )
+
+
+def _end_input(processor: OutputProcessor, stream_mode: str, token: int = 4):
+    """The output that ends the current input: a turn's end, or an
+    input-driven stream's completion report."""
+    if stream_mode == "input_driven":
+        return _report(processor, [token])
+    return _turn_end(processor, token)
 
 
 # @spec PSTATE-TURN-016 PSTATE-TURN-015
@@ -203,12 +260,13 @@ def test_admitted_streams_first_input_becomes_its_first_turn():
 
 
 # @spec PSTATE-HIST-005
-def test_update_replaces_the_prompt_text_and_ids():
-    processor = _processor()
-    _open(processor, prompt_token_ids=[1, 2, 3], prompt="abc")
+@pytest.mark.parametrize("stream_mode", STREAM_MODES)
+def test_update_replaces_the_prompt_text_and_ids(stream_mode):
+    processor = _processor(stream_mode=stream_mode)
+    _open(processor, prompt_token_ids=[1, 2, 3], prompt="abc", stream_mode=stream_mode)
     _queue_input(processor, [7, 8], prompt="de")
 
-    _turn_end(processor)
+    _end_input(processor, stream_mode)
 
     state = processor.request_states["s"]
     assert state.prompt == "de"
@@ -335,6 +393,36 @@ _TURN_BUILDERS = [
 ]
 
 
+def _core_outputs(turns: list[Turn], stream_mode: str) -> list[EngineCoreOutput]:
+    """Core's outputs for the turns. An input-driven stream's only stop token
+    ends its stop row, so each turn but the last becomes a completion report of
+    its ids without the stop token, and the last turn, which ends on one,
+    becomes the stop row."""
+    if stream_mode == "turn":
+        return [
+            EngineCoreOutput(
+                "s",
+                ids,
+                finish_reason=FinishReason.STOP if stop else FinishReason.LENGTH,
+            )
+            for ids, stop in turns
+        ]
+    *rows, (last_ids, last_stop) = turns
+    assert last_stop
+    reports = [
+        EngineCoreOutput(
+            "s",
+            ids[:-1] if stop else ids,
+            finish_reason=FinishReason.INPUT_COMPLETE,
+        )
+        for ids, stop in rows
+    ]
+    stop_row = EngineCoreOutput(
+        "s", last_ids, finish_reason=FinishReason.STOP, terminal=True
+    )
+    return reports + [stop_row]
+
+
 def _stream(
     tokenizer,
     turns: list[Turn],
@@ -342,14 +430,18 @@ def _stream(
     prompts: list[list[int]],
     first_input: list[int] | None = None,
     after_turn=None,
+    *,
+    stream_mode: str = "turn",
     **sampling_kwargs,
 ) -> tuple[str, list[str]]:
     """Run the turns through a state stream, each input sent once the previous
     turn ends, and return the joined deltas and each turn's delta. With
     `first_input`, the stream opens as an admitted one does, with the `opener`
     prompt (empty), and the first turn's input follows."""
-    processor = _processor(tokenizer)
-    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "s")
+    processor = _processor(tokenizer, stream_mode=stream_mode)
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, "s", **_mode(stream_mode)
+    )
     processor.add_request(
         _input("s", opener, detokenize=True, **sampling_kwargs), None, queue=queue
     )
@@ -358,16 +450,8 @@ def _stream(
             _input("s", first_input, detokenize=True, **sampling_kwargs), None
         )
     deltas = []
-    for i, (ids, stop) in enumerate(turns):
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    "s",
-                    ids,
-                    finish_reason=FinishReason.STOP if stop else FinishReason.LENGTH,
-                )
-            ]
-        )
+    for i, core_output in enumerate(_core_outputs(turns, stream_mode)):
+        processor.process_outputs([core_output])
         output = queue.get_nowait()
         assert output is not None
         deltas.append(output.outputs[0].text)
@@ -402,6 +486,7 @@ _SPECIAL_ONLY_PROMPTS = [[1], [1, 1], [2, 1]]
 
 
 # @spec PSTATE-HIST-005 PSTATE-HIST-010
+@pytest.mark.parametrize("stream_mode", STREAM_MODES)
 @pytest.mark.parametrize("make_turns", _TURN_BUILDERS)
 @pytest.mark.parametrize(
     "sampling_kwargs",
@@ -412,15 +497,21 @@ _SPECIAL_ONLY_PROMPTS = [[1], [1, 1], [2, 1]]
     ids=["skip_special", "keep_special_no_spaces"],
 )
 def test_stream_text_equals_one_request_decoding_the_turns_output(
-    sentencepiece_tokenizer, detokenizer_kind, make_turns, sampling_kwargs
+    sentencepiece_tokenizer, detokenizer_kind, make_turns, sampling_kwargs, stream_mode
 ):
+    """For an input-driven stream, the turns are its rows' outputs."""
     tokenizer = sentencepiece_tokenizer
     ids = tokenizer.encode(_SPEECH, add_special_tokens=False)
     turns = make_turns(tokenizer, ids)
     opener = [tokenizer.bos_token_id]
 
     text, deltas = _stream(
-        tokenizer, turns, opener, _SPECIAL_ONLY_PROMPTS, **sampling_kwargs
+        tokenizer,
+        turns,
+        opener,
+        _SPECIAL_ONLY_PROMPTS,
+        stream_mode=stream_mode,
+        **sampling_kwargs,
     )
 
     expected, decoded_ids = _reference(tokenizer, turns, opener, **sampling_kwargs)
@@ -435,9 +526,12 @@ def test_stream_text_equals_one_request_decoding_the_turns_output(
 
 
 # @spec PSTATE-HIST-005 PSTATE-HIST-010
+@pytest.mark.parametrize("stream_mode", STREAM_MODES)
 def test_turn_that_ends_inside_a_character_completes_it_in_the_next(
-    sentencepiece_tokenizer, detokenizer_kind
+    sentencepiece_tokenizer, detokenizer_kind, stream_mode
 ):
+    """For an input-driven stream, the character spans two completion
+    reports, with an empty report between them."""
     tokenizer = sentencepiece_tokenizer
     word = tokenizer.encode("ok", add_special_tokens=False)
     emoji = tokenizer.encode(" \U0001f600", add_special_tokens=False)
@@ -452,7 +546,11 @@ def test_turn_that_ends_inside_a_character_completes_it_in_the_next(
     ]
 
     text, deltas = _stream(
-        tokenizer, turns, [tokenizer.bos_token_id], _SPECIAL_ONLY_PROMPTS
+        tokenizer,
+        turns,
+        [tokenizer.bos_token_id],
+        _SPECIAL_ONLY_PROMPTS,
+        stream_mode=stream_mode,
     )
 
     assert text == "ok \U0001f600"
@@ -802,15 +900,16 @@ def test_logprobs_reset_each_turn():
 
 
 # @spec PSTATE-HIST-005
-def test_per_request_accumulators_reset_each_turn():
-    processor = _processor()
-    _open(processor)
+@pytest.mark.parametrize("stream_mode", STREAM_MODES)
+def test_per_request_accumulators_reset_each_turn(stream_mode):
+    processor = _processor(stream_mode=stream_mode)
+    _open(processor, stream_mode=stream_mode)
     _queue_input(processor, [7, 8])
     state = processor.request_states["s"]
     state.routed_experts_chunks.append(np.zeros((1, 1, 1), dtype=np.int16))
     state.weight_version_starts.append(("v1", 0))
 
-    _turn_end(processor)
+    _end_input(processor, stream_mode)
 
     assert state.routed_experts_chunks == []
     assert state.weight_version_starts == []
@@ -855,3 +954,181 @@ def test_terminal_output_is_delivered_behind_undelivered_turns_and_drops_inputs(
     assert not processor.has_request("s")
     outputs = [queue.get_nowait() for _ in range(MAX_PENDING + 1)]
     assert [output.finished for output in outputs] == [False] * MAX_PENDING + [True]
+
+
+def _row_text(tokenizer, ids: list[int], finish_reason, **fields) -> str:
+    """The text of an input-driven stream's first row."""
+    processor = _processor(tokenizer, stream_mode="input_driven")
+    queue = _open(
+        processor,
+        prompt_token_ids=[tokenizer.bos_token_id],
+        stream_mode="input_driven",
+        detokenize=True,
+    )
+    processor.process_outputs(
+        [EngineCoreOutput("s", ids, finish_reason=finish_reason, **fields)]
+    )
+    return queue.get_nowait().outputs[0].text
+
+
+# @spec PSTATE-REPORT-007
+def test_completion_report_decodes_every_token_of_its_row(sentencepiece_tokenizer):
+    tokenizer = sentencepiece_tokenizer
+    ids = tokenizer.encode("He tried to think", add_special_tokens=False)
+
+    # A stop row leaves its last token, the stop token, out of the text.
+    stopped = _row_text(tokenizer, ids, FinishReason.STOP, terminal=True)
+    reported = _row_text(tokenizer, ids, FinishReason.INPUT_COMPLETE)
+
+    assert stopped == "He tried to"
+    assert reported == "He tried to think"
+
+
+# @spec PSTATE-REPORT-008
+def test_completion_report_and_plain_request_finish_show_stop():
+    processor = _processor(stream_mode="input_driven")
+    stream = _admit(processor, stream_mode="input_driven")
+    _queue_input(processor, [7])
+    plain = RequestOutputCollector(RequestOutputKind.DELTA, "p")
+    processor.add_request(_input("p", [1, 2], resumable=False), None, queue=plain)
+
+    processor.process_outputs(
+        [
+            EngineCoreOutput("s", [4], finish_reason=FinishReason.INPUT_COMPLETE),
+            EngineCoreOutput("p", [5], finish_reason=FinishReason.INPUT_COMPLETE),
+        ]
+    )
+
+    report, finished = stream.get_nowait(), plain.get_nowait()
+    assert (report.finished, report.outputs[0].finish_reason) == (False, "stop")
+    assert (finished.finished, finished.outputs[0].finish_reason) == (True, "stop")
+
+
+def _timed_stream(*arrival_times: float) -> OutputProcessor:
+    """An admitted input-driven stream that logs stats, with one input per
+    arrival time."""
+    processor = _processor(stream_mode="input_driven", log_stats=True)
+    _admit(processor, stream_mode="input_driven")
+    for arrival_time in arrival_times:
+        _queue_input(processor, [7], arrival_time=arrival_time)
+    return processor
+
+
+def _step(processor: OutputProcessor, output: EngineCoreOutput, timestamp: float):
+    iteration_stats = IterationStats()
+    processor.process_outputs([output], timestamp, iteration_stats)
+    return iteration_stats
+
+
+# @spec PSTATE-REPORT-010
+@pytest.mark.parametrize("first_row", [[], [4, 5]], ids=["empty", "tokens"])
+def test_rows_record_time_to_first_token_once_then_inter_token_latency(first_row):
+    """The opener arrives at 0 and the first input at 100; each later input's
+    arrival does not restart the request's latency."""
+    processor = _timed_stream(100.0, 105.0, 106.0)
+    rows = [
+        EngineCoreOutput("s", first_row, finish_reason=FinishReason.INPUT_COMPLETE),
+        EngineCoreOutput("s", [], finish_reason=FinishReason.INPUT_COMPLETE),
+        EngineCoreOutput("s", [6, 2], finish_reason=FinishReason.STOP, terminal=True),
+    ]
+
+    steps = [
+        _step(processor, row, timestamp)
+        for row, timestamp in zip(rows, (200.0, 203.0, 204.5))
+    ]
+
+    first = steps[0]
+    assert first.time_to_first_tokens_iter == [first.iteration_timestamp - 100.0]
+    assert [step.time_to_first_tokens_iter for step in steps[1:]] == [[], []]
+    assert [step.inter_token_latencies_iter for step in steps] == [[], [3.0], [1.5]]
+    assert [step.num_generation_tokens for step in steps] == [len(first_row), 0, 2]
+
+
+# @spec PSTATE-REPORT-010
+def test_terminal_output_without_a_row_records_no_latency_sample():
+    processor = _timed_stream(100.0)
+    _step(
+        processor,
+        EngineCoreOutput("s", [4], finish_reason=FinishReason.INPUT_COMPLETE),
+        200.0,
+    )
+
+    close = _step(
+        processor,
+        EngineCoreOutput("s", [], finish_reason=FinishReason.STOP, terminal=True),
+        202.0,
+    )
+
+    assert close.time_to_first_tokens_iter == []
+    assert close.inter_token_latencies_iter == []
+
+
+_ROW_TOKENS = [10, 11, 12, 13]
+_END_ERROR = RequestError(code="validation_error", message="input too long")
+
+
+def _undelivered(stream_mode: str):
+    """A stream whose collector holds the output that ends its first input and
+    has those of the next three in its backlog."""
+    processor = _processor(stream_mode=stream_mode)
+    queue = _admit(processor, stream_mode=stream_mode)
+    for token in _ROW_TOKENS:
+        _queue_input(processor, [token])
+    for token in _ROW_TOKENS:
+        _end_input(processor, stream_mode, token)
+    return processor, queue
+
+
+# @spec PSTATE-END-011
+@pytest.mark.asyncio
+async def test_error_reaches_the_consumer_behind_undelivered_reports():
+    processor, queue = _undelivered("input_driven")
+    queue.credits = credits = asyncio.Semaphore(0)
+
+    _turn_end(
+        processor,
+        token=None,
+        finish_reason=FinishReason.ERROR,
+        terminal=True,
+        error=_END_ERROR,
+    )
+
+    for token in _ROW_TOKENS:
+        output = await queue.get()
+        assert (output.outputs[0].token_ids, output.finished) == ([token], False)
+        # The report returned its credit as the consumer took it.
+        assert not credits.locked()
+        await credits.acquire()
+    with pytest.raises(VLLMValidationError, match=_END_ERROR.message):
+        await queue.get()
+
+
+# @spec PSTATE-END-011
+def test_terminal_output_reaches_the_consumer_behind_undelivered_reports():
+    processor, queue = _undelivered("input_driven")
+
+    _turn_end(processor, token=None, terminal=True)
+
+    *reports, end = [queue.get_nowait() for _ in range(len(_ROW_TOKENS) + 1)]
+    assert [report.outputs[0].token_ids for report in reports] == [
+        [token] for token in _ROW_TOKENS
+    ]
+    assert not any(report.finished for report in reports)
+    assert end.finished
+
+
+# @spec PSTATE-END-011
+def test_error_drops_a_turn_streams_undelivered_turns():
+    """The ordered end is the input-driven stream's alone."""
+    processor, queue = _undelivered("turn")
+
+    _turn_end(
+        processor,
+        token=None,
+        finish_reason=FinishReason.ERROR,
+        terminal=True,
+        error=_END_ERROR,
+    )
+
+    with pytest.raises(VLLMValidationError, match=_END_ERROR.message):
+        queue.get_nowait()

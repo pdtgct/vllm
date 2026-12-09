@@ -1,0 +1,738 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Persistent state at the engine core for an input-driven model: admission
+refusals, stream-ending inputs at the ADD, ends with rows in flight, and plain
+requests through the engine-core process and the in-process client.
+
+Each test runs a bare `EngineCoreProc` over a real scheduler of a model that
+declares the input-driven mode, and steps the scheduler directly; the turn-mode
+rules are in `test_persistent_state_engine.py`.
+"""
+
+import re
+from collections.abc import Callable, Mapping
+from types import SimpleNamespace
+
+import pytest
+
+import vllm.v1.worker.gpu.sample.logits_processor.loader as logits_loader
+from tests.v1.core.test_persistent_state_scheduler import (
+    INPUT_COMPLETE,
+    INPUT_DRIVEN_FACTS,
+    REPEATS,
+    STATE_FACTS,
+    TOKEN,
+    make_scheduler,
+    rows_runner_output,
+    rows_step,
+    terminal_output,
+)
+from tests.v1.engine.test_persistent_state_engine import (
+    INAPPLICABLE,
+    _abort_from_eager_queue,
+    _abort_from_input_queue,
+    _add,
+    _admission,
+    _assert_ended_after_free,
+    _bare_core,
+    _close,
+    _core_request,
+    _CustomLogitsProcessor,
+    _drain_inputs,
+    _free_pages,
+    _no_tokens,
+    _only_output,
+    _params,
+    _paused_and_full,
+    _reject_in_preprocessing,
+    _reject_in_validation,
+    _spy_on_grammar_init,
+    _stream_request,
+)
+from vllm.config import ParallelConfig
+from vllm.config.fault_tolerance import FaultToleranceConfig
+from vllm.exceptions import VLLMValidationError
+from vllm.lora.request import LoRARequest
+from vllm.multimodal.cache.base import MultiModalCacheMissError
+from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
+from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
+from vllm.v1.request import Request
+
+ADAPTER = LoRARequest("adapter", 1, "/adapter")
+
+REFUSED_FIELDS = [
+    ("structured_outputs", dict(structured_outputs=StructuredOutputsParams(regex="a"))),
+    ("min_tokens", dict(min_tokens=1)),
+    ("repetition_detection", dict(repetition_detection=REPEATS)),
+    ("trace_decode_token_ids", dict(trace_decode_token_ids=[1])),
+    ("logprobs", dict(logprobs=0)),
+    ("logprob_token_ids", dict(logprob_token_ids=[1])),
+    ("prompt_logprobs", dict(prompt_logprobs=0)),
+    ("prompt_logprob_token_ids", dict(prompt_logprob_token_ids=[[1]])),
+]
+"""Fields every request of the mode is refused (PSTATE-DECL-024)."""
+
+HISTORY_READERS = [
+    ("presence_penalty", dict(presence_penalty=0.5)),
+    ("frequency_penalty", dict(frequency_penalty=0.5)),
+    ("repetition_penalty", dict(repetition_penalty=1.1)),
+    ("bad_words", dict(bad_words=["no"])),
+    ("thinking_token_budget", dict(thinking_token_budget=8)),
+]
+"""Stream fields whose effect reads the output history (PSTATE-DECL-034)."""
+
+STREAM_REFUSALS = [
+    *REFUSED_FIELDS,
+    *HISTORY_READERS,
+    ("lora_request", dict(lora_request=ADAPTER)),
+]
+"""What core refuses in a stream's admission and on each of its inputs."""
+
+STREAM_REFUSAL_IDS = [field for field, _ in STREAM_REFUSALS]
+
+CLIENT_OWNED = [
+    dict(n=2),
+    dict(stop=["."]),
+    dict(output_kind=RequestOutputKind.FINAL_ONLY),
+]
+"""Fields core neither refuses nor compares (PSTATE-DECL-034)."""
+
+PROCESSOR_SOURCES = ["model_config", "entry_point"]
+
+
+def _core(monkeypatch: pytest.MonkeyPatch, **scheduler_kwargs):
+    """A bare engine core over a real scheduler of an input-driven model, and
+    the scheduler's free page count before any request.
+
+    The core's own config describes the model as `ModelConfig` does for the
+    scheduler, with no custom logits processor loaded from either source.
+    """
+    scheduler = make_scheduler(
+        monkeypatch, facts=INPUT_DRIVEN_FACTS, **scheduler_kwargs
+    )
+    core = _bare_core(scheduler)
+    model_config = core.vllm_config.model_config
+    for name, value in {**STATE_FACTS, **INPUT_DRIVEN_FACTS}.items():
+        setattr(model_config, name, value)
+    model_config.logits_processors = None
+    monkeypatch.setattr(logits_loader, "entry_points", lambda **kwargs: [])
+    return core, _free_pages(scheduler)
+
+
+def _load_processors(
+    monkeypatch: pytest.MonkeyPatch, core: EngineCoreProc, source: str
+) -> None:
+    """Load a custom logits processor from the model config or an entry
+    point, as `AsyncLLM` reads them."""
+    if source == "model_config":
+        for config in (core.vllm_config, core.scheduler.vllm_config):
+            config.model_config.logits_processors = ["pkg.module:Processor"]
+        return
+    installed = SimpleNamespace(
+        name="custom",
+        value=f"{_CustomLogitsProcessor.__module__}:_CustomLogitsProcessor",
+        group=logits_loader.LOGITSPROCS_GROUP,
+        load=lambda: _CustomLogitsProcessor,
+    )
+    monkeypatch.setattr(logits_loader, "entry_points", lambda **kwargs: [installed])
+
+
+def _input(
+    request_id: str = "s",
+    num_tokens: int = 2,
+    *,
+    continuation: bool = True,
+    resumable: bool = True,
+    lora_request: LoRARequest | None = None,
+    **fields,
+) -> Request:
+    """An input of the stream `request_id`, or with `resumable` false a plain
+    request, whose sampling parameters set `fields`."""
+    request = _stream_request(
+        request_id,
+        num_tokens,
+        continuation=continuation,
+        resumable=resumable,
+        sampling_params=_params(**fields),
+    )
+    request.lora_request = lora_request
+    return request
+
+
+def _carrying(
+    request: EngineCoreRequest, lora_request: LoRARequest | None = None, **fields
+) -> EngineCoreRequest:
+    """`request` with sampling parameters that set `fields`."""
+    request.sampling_params = _params(**fields)
+    request.lora_request = lora_request
+    return request
+
+
+def _admission_carrying(**carried) -> EngineCoreRequest:
+    """An `admit_stream` request for `s` that carries `carried`."""
+    return _carrying(_admission(), **carried)
+
+
+def _plain_core_request(num_tokens: int = 2, **carried) -> EngineCoreRequest:
+    """A plain request `plain`, as a client sends it, that carries `carried`."""
+    return _carrying(
+        _core_request("plain", [1] * num_tokens, client_index=1), **carried
+    )
+
+
+def _open_stream(core: EngineCoreProc, *num_tokens: int) -> Request:
+    """Admit the stream `s` through the engine core and send one input of each
+    length in `num_tokens`."""
+    assert core.admit_stream(_admission()) is None
+    for n in num_tokens:
+        _add(core, _input(num_tokens=n))
+    return core.scheduler.requests["s"]
+
+
+def _make_idle(core: EngineCoreProc) -> None:
+    """Open `s` with one input and collect its only row."""
+    _open_stream(core, 2)
+    rows_step(core.scheduler, {"s": [TOKEN]})
+
+
+def _finishes(outputs: Mapping[int, EngineCoreOutputs], request_id: str = "s"):
+    """The finish reason and terminal flag of each output that one step's
+    `outputs` carry for `request_id`, in order."""
+    return [
+        (output.finish_reason, output.terminal)
+        for client_outputs in outputs.values()
+        for output in client_outputs.outputs
+        if output.request_id == request_id
+    ]
+
+
+def _assert_held_and_silent(core: EngineCoreProc) -> None:
+    """The ADD left the stream held and published nothing."""
+    assert core.output_queue.published == []
+    assert core.scheduler.has_request("s")
+
+
+def _assert_reported_then_ended(
+    core: EngineCoreProc,
+    free_pages: int,
+    finish_reason: FinishReason,
+    code: str | None = None,
+):
+    """Run the step that collects the accepted input's row, and assert that it
+    publishes the input's completion report and then the stream's terminal
+    output, with no tokens, after freeing the stream."""
+    _, outputs = rows_step(core.scheduler, {"s": [TOKEN]})
+
+    assert _finishes(outputs) == [(INPUT_COMPLETE, False), (finish_reason, True)]
+    end = terminal_output(outputs, "s")
+    assert end.new_token_ids == []
+    assert (end.error.code if end.error is not None else None) == code
+    assert not core.scheduler.has_request("s")
+    assert _free_pages(core.scheduler) == free_pages
+    return end
+
+
+def _assert_names_the_field(message: str, field: str) -> None:
+    assert re.search(f"{field}.* is not supported for this model", message)
+
+
+# Admission
+
+
+# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-001, PSTATE-DECL-024
+# @spec PSTATE-DECL-025, PSTATE-DECL-034
+@pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
+def test_admit_stream_refuses_a_refused_field_or_adapter(monkeypatch, field, carried):
+    """A refusal creates no request, publishes nothing and compiles no
+    grammar."""
+    core, _ = _core(monkeypatch)
+    grammar_init = _spy_on_grammar_init(core)
+
+    assert core.admit_stream(_admission_carrying(**carried)) == "validation_error"
+
+    assert not core.scheduler.has_request("s")
+    assert core.output_queue.published == []
+    grammar_init.assert_not_called()
+
+
+# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-018, PSTATE-DECL-024
+# @spec PSTATE-DECL-025, PSTATE-DECL-034
+@pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
+def test_opening_add_with_a_refused_field_or_adapter_gets_a_terminal_error(
+    monkeypatch, field, carried
+):
+    core, free_pages = _core(monkeypatch)
+
+    _add(core, _input(continuation=False, **carried))
+
+    assert not core.scheduler.has_request("s")
+    output = _assert_ended_after_free(
+        core, free_pages, FinishReason.ERROR, "validation_error"
+    )
+    assert output.error.retryable is False
+    _assert_names_the_field(output.error.message, field)
+
+
+# @spec PSTATE-ADMIT-025, PSTATE-DECL-034
+@pytest.mark.parametrize("source", PROCESSOR_SOURCES)
+def test_admit_stream_refuses_while_custom_logits_processors_are_loaded(
+    monkeypatch, source
+):
+    core, _ = _core(monkeypatch)
+    _load_processors(monkeypatch, core, source)
+
+    assert core.admit_stream(_admission()) == "validation_error"
+
+    assert not core.scheduler.has_request("s")
+    assert core.output_queue.published == []
+
+
+# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-018, PSTATE-DECL-034
+@pytest.mark.parametrize("source", PROCESSOR_SOURCES)
+def test_opening_add_is_refused_while_custom_logits_processors_are_loaded(
+    monkeypatch, source
+):
+    core, free_pages = _core(monkeypatch)
+    _load_processors(monkeypatch, core, source)
+
+    _add(core, _input(continuation=False))
+
+    assert not core.scheduler.has_request("s")
+    output = _assert_ended_after_free(
+        core, free_pages, FinishReason.ERROR, "validation_error"
+    )
+    _assert_names_the_field(output.error.message, "logits_processors")
+
+
+# @spec PSTATE-ADMIT-001, PSTATE-ADMIT-022, PSTATE-ADMIT-025
+@pytest.mark.parametrize(
+    ("held", "carried", "reason"),
+    [
+        (True, dict(min_tokens=1), "duplicate_request_id"),
+        (False, dict(min_tokens=1), "validation_error"),
+        (False, {}, "engine_paused"),
+    ],
+    ids=["held_id_first", "validation_before_pause", "pause_before_capacity"],
+)
+def test_admit_stream_returns_the_first_refusal_in_order(
+    monkeypatch, held, carried, reason
+):
+    # Full either way: the held stream takes one of two rows, or nothing is
+    # held and the single row is taken.
+    core, _ = _core(monkeypatch, max_num_seqs=2 if held else 1)
+    if held:
+        _open_stream(core)
+    _paused_and_full(core)
+
+    assert core.admit_stream(_admission_carrying(**carried)) == reason
+
+
+# @spec PSTATE-ADMIT-022, PSTATE-ADMIT-018, PSTATE-ADMIT-025, PSTATE-ADMIT-021
+@pytest.mark.parametrize("held", [True, False], ids=["held_id_first", "validation"])
+def test_opening_add_takes_the_first_refusal_in_order(monkeypatch, held):
+    """An opener whose id core holds ends the held stream, whatever it
+    carries; otherwise its refused field outranks the pause and capacity."""
+    core, free_pages = _core(monkeypatch, max_num_seqs=2 if held else 1)
+    if held:
+        _open_stream(core)
+    _paused_and_full(core)
+
+    _add(core, _input(continuation=False, min_tokens=1))
+
+    assert not core.scheduler.has_request("s")
+    _, output, _, _ = _only_output(core)
+    assert (output.request_id, output.finish_reason, output.terminal) == (
+        "s",
+        FinishReason.ERROR,
+        True,
+    )
+    if held:
+        assert output.error is None
+    else:
+        assert output.error is not None
+        assert (output.error.code, output.error.retryable) == (
+            "validation_error",
+            False,
+        )
+
+
+# Stream-ending inputs
+
+
+# @spec PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-DECL-034
+# @spec PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+@pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
+def test_input_with_a_refused_field_or_adapter_ends_the_stream_after_earlier_inputs(
+    monkeypatch, field, carried
+):
+    """The input becomes the stream's end entry: the input accepted before it
+    still runs and reports, then the stream ends with the refusal."""
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core, 2)
+
+    _add(core, _input(**carried))
+
+    _assert_held_and_silent(core)
+    end = _assert_reported_then_ended(
+        core, free_pages, FinishReason.ERROR, "validation_error"
+    )
+    _assert_names_the_field(end.error.message, field)
+
+
+# @spec PSTATE-TURN-019, PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+@pytest.mark.parametrize("make", INAPPLICABLE.values(), ids=INAPPLICABLE.keys())
+def test_inapplicable_continuation_ends_the_stream_after_earlier_inputs(
+    monkeypatch, make
+):
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core, 2)
+
+    _add(core, make(continuation=True))
+
+    _assert_held_and_silent(core)
+    _assert_reported_then_ended(
+        core, free_pages, FinishReason.ERROR, "validation_error"
+    )
+
+
+def _reject_on_cache_miss(core: EngineCoreProc, request: EngineCoreRequest):
+    core._handle_mm_cache_miss(request, MultiModalCacheMissError(["h1"]))
+
+
+# @spec PSTATE-ADMIT-022, PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+@pytest.mark.parametrize(
+    ("reject", "code"),
+    [
+        (_reject_in_validation, "validation_error"),
+        (_reject_in_preprocessing, None),
+        (_reject_on_cache_miss, "multimodal_cache_miss"),
+    ],
+    ids=["validation", "preprocessing", "cache_miss"],
+)
+def test_rejected_continuation_ends_the_stream_after_earlier_inputs(
+    monkeypatch, reject, code
+):
+    """A cache miss's terminal output still names the missed hashes."""
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core, 2)
+
+    reject(
+        core,
+        _core_request("s", [1], resumable=True, continuation=True, client_index=1),
+    )
+    _drain_inputs(core)
+
+    _assert_held_and_silent(core)
+    end = _assert_reported_then_ended(core, free_pages, FinishReason.ERROR, code)
+    if reject is _reject_on_cache_miss:
+        assert end.mm_cache_miss_hashes == ["h1"]
+
+
+LATE_INPUTS = {
+    **INAPPLICABLE,
+    "refused": lambda continuation: _input(min_tokens=1),
+    "applicable": lambda continuation: _input(),
+}
+
+
+# @spec PSTATE-END-001, PSTATE-TURN-019, PSTATE-END-007
+@pytest.mark.parametrize("make", LATE_INPUTS.values(), ids=LATE_INPUTS.keys())
+def test_input_after_the_end_entry_is_dropped(monkeypatch, make):
+    """Whatever an input after the close carries, the close still ends the
+    stream once the inputs before it report."""
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core, 2)
+    _add(core, _close())
+
+    _add(core, make(continuation=True))
+
+    _assert_held_and_silent(core)
+    _assert_reported_then_ended(core, free_pages, FinishReason.STOP)
+
+
+# @spec PSTATE-DECL-029, PSTATE-DECL-030, PSTATE-END-001
+@pytest.mark.parametrize(
+    ("temperature", "ends"), [(0.5, False), (0.7, True)], ids=["same", "changed"]
+)
+def test_opening_add_fixes_the_streams_sampling_parameters(
+    monkeypatch, temperature, ends
+):
+    """A stream that skipped `admit_stream` takes its fixed fields from its
+    opening ADD."""
+    core, free_pages = _core(monkeypatch)
+    _add(core, _input(continuation=False, temperature=0.5))
+
+    _add(core, _input(temperature=temperature))
+
+    _assert_held_and_silent(core)
+    if ends:
+        _assert_reported_then_ended(
+            core, free_pages, FinishReason.ERROR, "validation_error"
+        )
+    else:
+        _, outputs = rows_step(core.scheduler, {"s": [TOKEN]})
+        assert _finishes(outputs) == [(INPUT_COMPLETE, False)]
+        assert core.scheduler.has_request("s")
+
+
+# @spec PSTATE-DECL-034, PSTATE-END-001
+@pytest.mark.parametrize("where", ["admission", "input"])
+@pytest.mark.parametrize("fields", CLIENT_OWNED, ids=["n", "stop", "output_kind"])
+def test_client_owned_fields_are_neither_refused_nor_compared(
+    monkeypatch, fields, where
+):
+    """The stream is admitted and its input applied, though the input's
+    client-owned field differs from the admission's."""
+    core, _ = _core(monkeypatch)
+    admitted = fields if where == "admission" else {}
+    assert core.admit_stream(_admission_carrying(**admitted)) is None
+
+    _add(core, _input(**(fields if where == "input" else {})))
+
+    _assert_held_and_silent(core)
+    _, outputs = rows_step(core.scheduler, {"s": [TOKEN]})
+    assert _finishes(outputs) == [(INPUT_COMPLETE, False)]
+    assert core.scheduler.has_request("s")
+
+
+# Ends at the ADD boundary
+
+END_ENTRIES = {
+    "close": (_close, FinishReason.STOP, None),
+    "refused": (lambda: _input(min_tokens=1), FinishReason.ERROR, "validation_error"),
+    "inapplicable": (
+        lambda: _no_tokens(continuation=True),
+        FinishReason.ERROR,
+        "validation_error",
+    ),
+}
+
+
+# @spec PSTATE-END-004, PSTATE-END-006, PSTATE-PAGE-004
+@pytest.mark.parametrize(
+    ("make", "finish_reason", "code"), END_ENTRIES.values(), ids=END_ENTRIES.keys()
+)
+def test_end_entry_reaching_an_idle_stream_finishes_it_at_its_add(
+    monkeypatch, make, finish_reason, code
+):
+    """With no input left and no row in flight, the ADD itself publishes the
+    one terminal output, after the free."""
+    core, free_pages = _core(monkeypatch)
+    _make_idle(core)
+
+    _add(core, make())
+
+    assert not core.scheduler.has_request("s")
+    _assert_ended_after_free(core, free_pages, finish_reason, code)
+
+
+# @spec PSTATE-END-006, PSTATE-END-004, PSTATE-PAGE-004
+@pytest.mark.parametrize(
+    ("make", "finish_reason", "code"),
+    [END_ENTRIES["close"], END_ENTRIES["refused"]],
+    ids=["close", "refused_first_input"],
+)
+def test_end_entry_reaching_an_admitted_stream_finishes_it_at_its_add(
+    monkeypatch, make, finish_reason, code
+):
+    """The close is a guard: it finishes an admitted stream as it does a
+    turn stream."""
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core)
+
+    _add(core, make())
+
+    assert not core.scheduler.has_request("s")
+    _assert_ended_after_free(core, free_pages, finish_reason, code)
+
+
+# @spec PSTATE-END-001, PSTATE-ADMIT-022, PSTATE-TURN-006
+def test_continuation_for_an_unheld_stream_is_dropped_before_any_end_check(
+    monkeypatch,
+):
+    """Guard: passes on the base, where the drop is the first ADD guard."""
+    core, _ = _core(monkeypatch)
+
+    _add(core, _input(min_tokens=1))
+
+    assert not core.scheduler.has_request("s")
+    assert core.output_queue.published == []
+
+
+# @spec PSTATE-ADMIT-022, PSTATE-END-001, PSTATE-END-010
+def test_shutdown_rejects_an_input_before_any_end_check(monkeypatch):
+    """Guard: the stream ends at once as an abort, with its accepted input
+    unrun, instead of taking the input as its end entry."""
+    core, free_pages = _core(monkeypatch)
+    _open_stream(core, 2)
+    core.shutdown_state = EngineShutdownState.REQUESTED
+
+    _add(core, _input(min_tokens=1))
+
+    assert not core.scheduler.has_request("s")
+    _assert_ended_after_free(core, free_pages, FinishReason.ABORT)
+
+
+# Ends with rows in flight
+
+
+def _pause_aborting(core: EngineCoreProc) -> None:
+    core.pause_scheduler(mode="abort", clear_cache=False)
+
+
+def _shut_down(core: EngineCoreProc) -> None:
+    core.shutdown_state = EngineShutdownState.REQUESTED
+    core.vllm_config.shutdown_timeout = 0
+    core._handle_shutdown()
+
+
+def _input_in_shutdown(core: EngineCoreProc) -> None:
+    core.shutdown_state = EngineShutdownState.REQUESTED
+    _add(core, _input())
+
+
+def _opener_for_the_held_id(core: EngineCoreProc) -> None:
+    _add(core, _input(continuation=False))
+
+
+def _recover_under_fail_policy(core: EngineCoreProc) -> None:
+    """Run the fault sentinel's recovery from a failed step under
+    `request_failure_policy="fail"`, with no worker left to query."""
+    parallel_config = ParallelConfig()
+    parallel_config.fault_tolerance_config = FaultToleranceConfig(
+        request_failure_policy="fail"
+    )
+    core.engine_index = 0
+    core.model_executor.is_failed = True
+    EngineCoreSentinel(core, parallel_config).on_fault(RuntimeError("step failed"))
+
+
+END_CAUSES: dict[str, tuple[Callable[[EngineCoreProc], None], FinishReason]] = {
+    "abort_from_input_queue": (_abort_from_input_queue, FinishReason.ABORT),
+    "abort_from_eager_queue": (_abort_from_eager_queue, FinishReason.ABORT),
+    "abort_mode_pause": (_pause_aborting, FinishReason.ABORT),
+    "shutdown": (_shut_down, FinishReason.ABORT),
+    "input_in_shutdown": (_input_in_shutdown, FinishReason.ABORT),
+    "opener_for_the_held_id": (_opener_for_the_held_id, FinishReason.ERROR),
+    "fail_policy_recovery": (_recover_under_fail_policy, FinishReason.ABORT),
+}
+
+
+# @spec PSTATE-END-010, PSTATE-PAGE-004, PSTATE-PAGE-008
+@pytest.mark.parametrize(
+    ("end", "finish_reason"), END_CAUSES.values(), ids=END_CAUSES.keys()
+)
+def test_end_with_two_rows_in_flight_frees_the_stream_at_once(
+    monkeypatch, end, finish_reason
+):
+    """The queued input is dropped, the outputs of both rows are dropped when
+    they arrive, and the one terminal output follows the free."""
+    core, free_pages = _core(monkeypatch, async_scheduling=True)
+    _open_stream(core, 2, 2, 2)
+    in_flight = [core.scheduler.schedule(), core.scheduler.schedule()]
+    # No barrier holds the stream while its first row is in flight.
+    assert ["s" in step.num_scheduled_tokens for step in in_flight] == [True, True]
+
+    end(core)
+    collected = [
+        core.scheduler.update_from_output(
+            step, rows_runner_output(step, {"s": [TOKEN]})
+        )
+        for step in in_flight
+    ]
+
+    assert not core.scheduler.has_request("s")
+    assert [_finishes(outputs) for outputs in collected] == [[], []]
+    _assert_ended_after_free(core, free_pages, finish_reason)
+
+
+# Plain requests
+
+PLAIN_REFUSALS = [
+    *[pytest.param(carried, {}, field, id=field) for field, carried in REFUSED_FIELDS],
+    pytest.param(dict(lora_request=ADAPTER), {}, "lora_request", id="lora_request"),
+    pytest.param(
+        dict(num_tokens=9), dict(max_num_scheduled_tokens=8), None, id="unfit_prompt"
+    ),
+]
+"""What core refuses at a plain request's ADD, with the scheduler options it
+needs and the field its message names."""
+
+
+# @spec PSTATE-ADMIT-023, PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-INPUT-028
+@pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
+def test_engine_core_process_rejects_a_plain_request_at_its_add(
+    monkeypatch, carried, scheduler_kwargs, field
+):
+    """The rejection is published at the ADD, before the request joins the
+    waiting queue, and is not terminal: a plain request is not a stream."""
+    core, _ = _core(monkeypatch, **scheduler_kwargs)
+
+    _add(core, _input("plain", continuation=False, resumable=False, **carried))
+
+    assert not core.scheduler.has_request("plain")
+    _, output, _, _ = _only_output(core)
+    assert (output.request_id, output.finish_reason, output.terminal) == (
+        "plain",
+        FinishReason.ERROR,
+        False,
+    )
+    assert output.error is not None and output.error.code == "validation_error"
+    if field is not None:
+        _assert_names_the_field(output.error.message, field)
+
+
+def _in_process_client(monkeypatch: pytest.MonkeyPatch, **scheduler_kwargs):
+    """An in-process client over an `EngineCore` that holds what `_core`'s
+    engine-core process holds."""
+    process, _ = _core(monkeypatch, **scheduler_kwargs)
+    _spy_on_grammar_init(process)
+    engine_core = object.__new__(EngineCore)
+    engine_core.__dict__.update(process.__dict__)
+    client = object.__new__(InprocClient)
+    client.engine_core = engine_core
+    return client
+
+
+# @spec PSTATE-ADMIT-023, PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-INPUT-028
+@pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
+def test_in_process_client_raises_a_plain_request_refusal(
+    monkeypatch, carried, scheduler_kwargs, field
+):
+    client = _in_process_client(monkeypatch, **scheduler_kwargs)
+
+    with pytest.raises(VLLMValidationError) as raised:
+        client.add_request(_plain_core_request(**carried))
+
+    assert not client.engine_core.scheduler.has_request("plain")
+    if field is not None:
+        _assert_names_the_field(str(raised.value), field)
+
+
+# @spec PSTATE-DECL-026, PSTATE-ADMIT-031
+@pytest.mark.parametrize(
+    ("carried", "source"),
+    [
+        *[pytest.param(carried, None, id=field) for field, carried in HISTORY_READERS],
+        *[
+            pytest.param(carried, None, id=next(iter(carried)))
+            for carried in CLIENT_OWNED
+        ],
+        *[pytest.param({}, source, id=source) for source in PROCESSOR_SOURCES],
+    ],
+)
+def test_plain_request_keeps_what_a_stream_is_refused(monkeypatch, carried, source):
+    """Guard: passes on the base. A plain request opens without admission and
+    keeps every parameter upstream accepts beyond those every request of the
+    mode is refused."""
+    core, _ = _core(monkeypatch)
+    if source is not None:
+        _load_processors(monkeypatch, core, source)
+
+    _add(core, _input("plain", continuation=False, resumable=False, **carried))
+
+    assert core.scheduler.has_request("plain")
+    assert core.output_queue.published == []

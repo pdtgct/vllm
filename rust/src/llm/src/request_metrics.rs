@@ -559,8 +559,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        RequestMetricsTracker, RequestTimestamps, diff_or_zero, resolve_request_metric_handles,
+        RequestMetricsTracker, RequestSuccessCounters, RequestTimestamps, diff_or_zero,
+        resolve_request_metric_handles,
     };
+    use crate::FinishReason;
 
     #[test]
     fn tracker_updates_timing_state_across_prefill_decode_and_finish() {
@@ -631,5 +633,17 @@ mod tests {
             diff_or_zero(tracker.last_token_ts, tracker.first_token_ts),
             1.5
         );
+    }
+
+    // @spec PSTATE-REPORT-018
+    /// Like Python, a plain request that finishes with `InputComplete` counts
+    /// as a stop.
+    #[test]
+    fn input_complete_counts_as_request_success_stop() {
+        let counters = RequestSuccessCounters::resolve("input-complete-success", 0);
+
+        counters.get(&FinishReason::InputComplete).inc();
+
+        assert_eq!((counters.stop.get(), counters.total()), (1, 1));
     }
 }

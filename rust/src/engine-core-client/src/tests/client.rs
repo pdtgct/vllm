@@ -3966,6 +3966,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let simple_cpu_offload_stats_hex =
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
+    let input_complete_outputs_hex =
+        lines.next().expect("missing input-complete outputs fixture line");
 
     let request_bytes = hex::decode(request_hex).unwrap();
     let multimodal_request_bytes = hex::decode(multimodal_request_hex).unwrap();
@@ -4139,6 +4141,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         )
     "#]]
     .assert_debug_eq(&decoded_outputs);
+
+    // @spec PSTATE-REPORT-019, PSTATE-REPORT-013
+    let input_complete_outputs: EngineCoreOutputs =
+        rmp_serde::from_slice(&hex::decode(input_complete_outputs_hex).unwrap()).unwrap();
+    assert_eq!(
+        input_complete_outputs.as_request_batch().unwrap().outputs[0].finish_reason,
+        Some(EngineCoreFinishReason::InputComplete)
+    );
 
     let decode_frames = |line: &str| {
         line.split_whitespace()

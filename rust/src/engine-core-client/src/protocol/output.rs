@@ -618,6 +618,28 @@ mod tests {
         );
     }
 
+    // @spec PSTATE-REPORT-013
+    /// An input-driven model's completion report finishes with the value 5.
+    #[test]
+    fn engine_core_outputs_decode_input_complete_finish_reason() {
+        let output = OpaqueValue::Array(vec![
+            "req-1".into(),
+            OpaqueValue::Array(vec![42.into()]),
+            OpaqueValue::Nil,
+            OpaqueValue::Nil,
+            OpaqueValue::Nil,
+            5.into(),
+        ]);
+        let frames = [Bytes::from(encode_msgpack(&(0, vec![output])).unwrap())];
+
+        let decoded = EngineCoreOutputs::from_frames(&frames).unwrap();
+
+        assert_eq!(
+            decoded.as_request_batch().unwrap().outputs[0].finish_reason,
+            Some(EngineCoreFinishReason::InputComplete)
+        );
+    }
+
     #[test]
     fn engine_core_outputs_classify_request_batch() {
         let outputs = WireEngineCoreOutputs {

@@ -4,11 +4,14 @@
 
 The dummy-model plugin's `StubPersistentStateForCausalLM` emits a function of
 every token the request has fed it and ends each turn with EOS, so a lost,
-shared, uninitialized or doubly written state changes the tokens.
+shared, uninitialized or doubly written state changes the tokens. Its
+input-driven variant returns, for each input's row, tokens that depend on
+every input the stream has applied.
 """
 
 import asyncio
 import gc
+import itertools
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -30,10 +33,12 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import StreamingInput
 from vllm.inputs import TokensPrompt
+from vllm.model_executor.model_loader import get_model_cls
+from vllm.model_executor.models.interfaces import SupportsRealtime, supports_realtime
 from vllm.plugins import load_general_plugins
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.vmm_driver import vmm_unavailable_reason
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import InprocClient
@@ -47,7 +52,11 @@ MAX_TOKENS = 16
 STUB_ARCH = "StubPersistentStateForCausalLM"
 NO_WARMUP_ARCH = "StubNoWarmupPersistentStateForCausalLM"
 CHUNKED_ARCH = "StubChunkedPrefillPersistentStateForCausalLM"
+INPUT_DRIVEN_ARCH = "StubInputDrivenPersistentStateForCausalLM"
 INITIAL_TOTAL = 5
+
+INPUT_COMPLETE = 5
+"""`FinishReason.INPUT_COMPLETE` as it crosses the engine-core protocol."""
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
@@ -86,8 +95,9 @@ def _llm(**kwargs) -> Iterator[LLM]:
 
 
 def _register_no_warmup_arch() -> None:
-    """Register the stub variants the plugin does not."""
-    for arch in (NO_WARMUP_ARCH, CHUNKED_ARCH):
+    """Register the stub variants the plugin does not, and the input-driven
+    stub where the plugin is not installed."""
+    for arch in (NO_WARMUP_ARCH, CHUNKED_ARCH, INPUT_DRIVEN_ARCH):
         if arch not in ModelRegistry.get_supported_archs():
             ModelRegistry.register_model(
                 arch, f"vllm_add_dummy_model.my_persistent_state:{arch}"
@@ -95,8 +105,11 @@ def _register_no_warmup_arch() -> None:
 
 
 @contextmanager
-def _in_process_llm(arch: str = STUB_ARCH, **kwargs) -> Iterator[LLM]:
-    """An engine in this process, so a test can read the stub's `EVENTS`.
+def _in_process_llm(
+    arch: str = STUB_ARCH, *, hf_overrides: dict | None = None, **kwargs
+) -> Iterator[LLM]:
+    """An engine in this process, so a test can read the stub's `EVENTS`;
+    `hf_overrides` adds to or replaces the stub's own.
 
     Without an extensible KV cache, which refuses the block-count override
     the stub's 16-byte page needs; the sizing warmup is covered by the worker
@@ -105,7 +118,9 @@ def _in_process_llm(arch: str = STUB_ARCH, **kwargs) -> Iterator[LLM]:
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     _register_no_warmup_arch()
     _clear_stub_records()
-    engine_kwargs = _engine_kwargs(arch, stub_initial_total=INITIAL_TOTAL)
+    engine_kwargs = _engine_kwargs(
+        arch, **{"stub_initial_total": INITIAL_TOTAL, **(hf_overrides or {})}
+    )
     with _llm(**{**engine_kwargs, **kwargs}) as llm:
         yield llm
 
@@ -151,6 +166,7 @@ def _clear_stub_records() -> None:
         stub.LAYOUTS_AT_CAPTURE,
         stub.CAPTURES,
         stub.FORWARDS,
+        stub.STATUS_SLOTS,
     ):
         records.clear()
 
@@ -161,13 +177,13 @@ def _runner(llm: LLM):
     return client.engine_core.model_executor.driver_worker.worker.model_runner
 
 
-# @spec PSTATE-DECL-004
+# @spec PSTATE-DECL-019 PSTATE-DECL-004
 @pytest.mark.parametrize(
     ("arch", "declared"),
     [
-        (STUB_ARCH, (True, True, frozenset({"eos"}), False)),
-        (NO_WARMUP_ARCH, (False, False, frozenset({"eos"}), False)),
-        (CHUNKED_ARCH, (True, True, frozenset({"eos"}), True)),
+        (STUB_ARCH, (True, True, frozenset({"eos"}), False, "turn", None)),
+        (NO_WARMUP_ARCH, (False, False, frozenset({"eos"}), False, "turn", None)),
+        (CHUNKED_ARCH, (True, True, frozenset({"eos"}), True, "turn", None)),
     ],
 )
 def test_model_config_exposes_the_state_declarations(arch, declared):
@@ -182,7 +198,23 @@ def test_model_config_exposes_the_state_declarations(arch, declared):
         config.persistent_state_accepts_synthetic_warmup,
         config.persistent_state_resumable_stops,
         config.persistent_state_chunked_prefill,
+        config.persistent_state_stream_mode,
+        config.persistent_state_max_row_output_tokens,
     ) == declared
+
+
+# @spec PSTATE-DECL-019
+def test_model_config_exposes_the_input_driven_declarations():
+    load_general_plugins()
+    _register_no_warmup_arch()
+    config = ModelConfig(
+        model="facebook/opt-125m", hf_overrides={"architectures": [INPUT_DRIVEN_ARCH]}
+    )
+    assert config.has_persistent_state
+    assert (
+        config.persistent_state_stream_mode,
+        config.persistent_state_max_row_output_tokens,
+    ) == ("input_driven", stub.ROW_BOUND)
 
 
 class _DuplexStub(stub.StubPersistentStateForCausalLM):
@@ -213,6 +245,78 @@ def test_configuration_refuses_an_unknown_resumable_stop():
     load_general_plugins()
     with pytest.raises(ValueError, match="persistent_state_resumable_stops"):
         _config_for(_UnknownStopStub)
+
+
+class _InputDrivenChunkedStub(stub.StubInputDrivenPersistentStateForCausalLM):
+    persistent_state_chunked_prefill = True
+
+
+class _InputDrivenUnboundedStub(stub.StubInputDrivenPersistentStateForCausalLM):
+    persistent_state_max_row_output_tokens = None
+
+
+class _InputDrivenZeroBoundStub(stub.StubInputDrivenPersistentStateForCausalLM):
+    persistent_state_max_row_output_tokens = 0
+
+
+# @spec PSTATE-DECL-020
+@pytest.mark.parametrize(
+    ("model_cls", "attribute"),
+    [
+        (_InputDrivenChunkedStub, "persistent_state_chunked_prefill"),
+        (_InputDrivenUnboundedStub, "persistent_state_max_row_output_tokens"),
+        (_InputDrivenZeroBoundStub, "persistent_state_max_row_output_tokens"),
+    ],
+)
+def test_configuration_refuses_an_input_driven_model_it_cannot_serve(
+    model_cls, attribute
+):
+    """Chunked prefill splits the input one row applies whole, and the row
+    bound sizes every row's output."""
+    load_general_plugins()
+    with pytest.raises(ValueError, match=attribute):
+        _config_for(model_cls)
+
+
+class _InputDrivenUnreadStopsStub(stub.StubInputDrivenPersistentStateForCausalLM):
+    persistent_state_resumable_stops = frozenset({"eos", "stop_token"})
+
+
+class _InputDrivenPositionFreeStub(_InputDrivenUnreadStopsStub):
+    persistent_state_reads_positions = False
+
+
+# @spec PSTATE-DECL-021 PSTATE-DECL-004
+@pytest.mark.parametrize(
+    ("model_cls", "reads_positions"),
+    [(_InputDrivenUnreadStopsStub, True), (_InputDrivenPositionFreeStub, False)],
+)
+def test_configuration_reads_no_resumable_stops_of_an_input_driven_model(
+    model_cls, reads_positions
+):
+    """No stop of an input-driven stream is resumable, so a stop core would
+    refuse for a turn-stream model is not read; either position fact holds."""
+    load_general_plugins()
+    config = _config_for(model_cls)
+    assert config.persistent_state_reads_positions is reads_positions
+    assert config.persistent_state_stream_mode == "input_driven"
+
+
+class _InputDrivenRealtimeStub(
+    stub.StubInputDrivenPersistentStateForCausalLM, SupportsRealtime
+):
+    """Leaves `realtime_feeds_output_tokens` at its default."""
+
+
+# @spec PSTATE-DECL-033
+def test_configuration_accepts_an_input_driven_model_that_feeds_realtime_output():
+    """Setting `realtime_feeds_output_tokens` false is the model's duty; core
+    does not read it."""
+    load_general_plugins()
+    assert getattr(_InputDrivenRealtimeStub, "realtime_feeds_output_tokens", True)
+    config = _config_for(_InputDrivenRealtimeStub)
+    assert config.has_persistent_state
+    assert supports_realtime(get_model_cls(config))
 
 
 def _stub_layer_spec(**hf_config):
@@ -659,20 +763,38 @@ class _CoreDriver:
     refuses streaming inputs for a state model because the engine-core
     process owns the stream guards and terminal outputs; these tests read
     neither.
+
+    For the input-driven mode, `reports` keeps the tokens of each output that
+    finishes with `INPUT_COMPLETE` (a stream's completion reports, a plain
+    request's finishing output), `terminals` each request's terminal output
+    and `outputs` every output. `overlaps[i]` holds the ids in `batches[i]`
+    that had a row in a step still in flight when core scheduled it, so a
+    stream with two rows in flight at once appears there.
     """
 
     def __init__(self, core: EngineCore) -> None:
         self.core = core
         self.scheduler = core.scheduler
         self.turns: dict[str, list[list[int]]] = {}
+        self.reports: dict[str, list[list[int]]] = {}
+        self.terminals: dict[str, EngineCoreOutput] = {}
+        self.outputs: dict[str, list[EngineCoreOutput]] = {}
         self.batches: list[frozenset[str]] = []
+        self.overlaps: list[frozenset[str]] = []
         self.num_steps = 0
         schedule = self.scheduler.schedule
 
         def recording_schedule(*args, **kwargs):
+            in_flight = {
+                req_id
+                for _, scheduled, _ in core.batch_queue or ()
+                for req_id in scheduled.num_scheduled_tokens
+            }
             output = schedule(*args, **kwargs)
             if output.num_scheduled_tokens:
-                self.batches.append(frozenset(output.num_scheduled_tokens))
+                batch = frozenset(output.num_scheduled_tokens)
+                self.batches.append(batch)
+                self.overlaps.append(batch & in_flight)
             return output
 
         self.scheduler.schedule = recording_schedule
@@ -688,16 +810,28 @@ class _CoreDriver:
         """The next input of the admitted stream `request_id`."""
         self.add(_core_input(request_id, prompt, continuation=True))
 
+    def open(self, request_id: str, inputs: list[list[int]]) -> None:
+        """Admit the stream `request_id` and send it `inputs`."""
+        self.admit(request_id)
+        for prompt in inputs:
+            self.send(request_id, prompt)
+
     def step(self) -> None:
         outputs, model_executed = self.core.step_fn()
         self.core.post_step(model_executed)
         self.num_steps += 1
         for engine_core_outputs in (outputs or {}).values():
             for output in engine_core_outputs.outputs:
+                self.outputs.setdefault(output.request_id, []).append(output)
                 turns = self.turns.setdefault(output.request_id, [[]])
                 turns[-1].extend(output.new_token_ids)
                 if output.finish_reason is not None:
                     turns.append([])
+                if output.terminal:
+                    self.terminals[output.request_id] = output
+                elif output.finish_reason == INPUT_COMPLETE:
+                    reports = self.reports.setdefault(output.request_id, [])
+                    reports.append(list(output.new_token_ids))
 
     def run_until(self, done: Callable[[], bool], max_steps: int = 200) -> None:
         for _ in range(max_steps):
@@ -707,7 +841,15 @@ class _CoreDriver:
         raise AssertionError(f"not done after {max_steps} steps")
 
     def run_until_idle(self) -> None:
-        self.run_until(lambda: not self.scheduler.has_requests())
+        """Step until core holds no request and has no step in flight."""
+        self.run_until(
+            lambda: not self.scheduler.has_requests() and not self.core.batch_queue
+        )
+
+    def run_until_reported(self, request_id: str, num_reports: int) -> None:
+        """Step until core has published `num_reports` completion reports for
+        `request_id`."""
+        self.run_until(lambda: len(self.reports.get(request_id, [])) >= num_reports)
 
     def num_turns_ended(self, request_id: str) -> int:
         return len(self.turns.get(request_id, [[]])) - 1
@@ -715,6 +857,35 @@ class _CoreDriver:
     def tokens(self, request_id: str) -> list[list[int]]:
         """Each ended turn's tokens, EOS excluded."""
         return [without_eos(turn) for turn in self.turns[request_id][:-1]]
+
+    def published(self, request_id: str) -> list[int]:
+        """Every token core published for `request_id`, in order."""
+        outputs = self.outputs.get(request_id, [])
+        return [token for output in outputs for token in output.new_token_ids]
+
+
+def _assert_page_held(scheduler, request_id: str, block_id: int) -> None:
+    """`request_id` still references its page, and the pool cannot hand it to
+    another request."""
+    assert scheduler.kv_cache_manager.get_block_ids(request_id) == ([block_id],)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert pool.blocks[block_id].ref_cnt > 0
+    free = pool.free_block_queue.get_all_free_blocks()
+    assert block_id not in {block.block_id for block in free}
+
+
+def _page_addresses(runner, block_id: int) -> tuple[int, ...]:
+    """The device address of each state component's page `block_id`."""
+    [layout] = runner.model_state.state_group_layouts
+    [components] = layout.layers.values()
+    return tuple(component.page(block_id).data_ptr() for component in components)
+
+
+def _worker_row(runner, request_id: str) -> tuple[int, int]:
+    """The worker row of `request_id` and the first block id of its block-table
+    row."""
+    index = runner.req_states.req_id_to_index[request_id]
+    return index, int(runner.block_tables.block_tables[0].gpu[index, 0])
 
 
 FOLD_INPUTS = [[10, 20, 30], [40, 50], [60], [70, 80]]
@@ -740,16 +911,6 @@ def test_stream_keeps_its_page_and_address_through_forced_folds(async_scheduling
         scheduler = driver.scheduler
         stub.PAGES.clear()
 
-        pool = scheduler.kv_cache_manager.block_pool
-
-        def assert_page_held(block_id: int) -> None:
-            """The stream still references its page, and the pool cannot hand
-            it to another request."""
-            assert scheduler.kv_cache_manager.get_block_ids("s") == ([block_id],)
-            assert pool.blocks[block_id].ref_cnt > 0
-            free = pool.free_block_queue.get_all_free_blocks()
-            assert block_id not in {block.block_id for block in free}
-
         driver.admit("s")
         stream = scheduler.requests["s"]
         driver.send("s", FOLD_INPUTS[0])
@@ -757,7 +918,7 @@ def test_stream_keeps_its_page_and_address_through_forced_folds(async_scheduling
         driver.run_until(lambda: driver.num_turns_ended("s") == 1)
         assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
         [[page]] = scheduler.kv_cache_manager.get_block_ids("s")
-        assert_page_held(page)
+        _assert_page_held(scheduler, "s", page)
 
         driver.send("s", FOLD_INPUTS[1])
         assert stream.status == RequestStatus.WAITING
@@ -774,7 +935,7 @@ def test_stream_keeps_its_page_and_address_through_forced_folds(async_scheduling
             assert stream.status != RequestStatus.WAITING_FOR_STREAMING_REQ
             assert scheduler.num_waiting_for_streaming_input == 0
             assert len(stream.streaming_queue) == num_queued
-            assert_page_held(page)
+            _assert_page_held(scheduler, "s", page)
         driver.add(_close("s"))
         assert len(stream.streaming_queue) == 1
         driver.run_until(lambda: "s" not in scheduler.requests)
@@ -831,6 +992,62 @@ RESOLVED_MODES = {
 }
 
 
+def _graph_kwargs(cudagraph_mode: str | None) -> dict:
+    """Engine arguments for a runner graph mode with compilation off, or for an
+    eager run when `cudagraph_mode` is None. A piecewise mode uses breakable
+    CUDA graphs, around which the stub's state update runs eagerly."""
+    if cudagraph_mode is None:
+        return {"enforce_eager": True}
+    if CUDAGraphMode[cudagraph_mode].requires_piecewise_compilation():
+        os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
+    return {
+        "compilation_config": {
+            "mode": CompilationMode.NONE,
+            "cudagraph_mode": cudagraph_mode,
+        }
+    }
+
+
+def _count_steps(runner) -> list[int]:
+    """Count the runner's `execute_model` calls from now on, in the one entry
+    of the returned list."""
+    execute_model = runner.execute_model
+    num_steps = [0]
+
+    def counting_execute_model(*args, **kwargs):
+        num_steps[0] += 1
+        return execute_model(*args, **kwargs)
+
+    runner.execute_model = counting_execute_model
+    return num_steps
+
+
+def _assert_graphs_replayed(
+    cudagraph_mode: str | None,
+    resolved: CUDAGraphMode,
+    forwards: list[tuple[int, int]],
+    num_steps: int,
+) -> None:
+    """An eager run (`cudagraph_mode` None) ran a decode-only step through the
+    Python model forward; under a graph mode, core resolved the mode it should
+    and no decode-only step ran the forward, so each replayed a graph."""
+    decode_only_eager = [f for f in forwards if f[0] > 0 and f[1] == 0]
+    if cudagraph_mode is None:
+        assert decode_only_eager
+        return
+    assert resolved == RESOLVED_MODES[cudagraph_mode], resolved
+    # Unverified on hardware for breakable piecewise graphs: assumes a
+    # replayed graph runs no Python model forward.
+    assert decode_only_eager == [], (
+        "a decode-only step ran the Python model forward, so it did not "
+        f"replay a graph (resolved {resolved}, forwards {forwards})"
+    )
+    assert len(forwards) < num_steps, (
+        f"every one of {num_steps} steps ran the Python model forward, so "
+        f"none replayed a graph (resolved {resolved}, forwards {forwards})"
+    )
+
+
 # @spec PSTATE-ACC-005 PSTATE-DECL-006
 @requires_cuda
 @create_new_process_for_each_test("spawn")
@@ -839,21 +1056,11 @@ def test_runner_graph_replays_each_row_on_its_own_page(cudagraph_mode):
     """Two requests on different pages decode together through a runner graph
     captured with compilation off, and produce the tokens and page contents of
     the stub's eager semantics, which the eager arm (`None`) checks too; the
-    page no request holds keeps its contents. A piecewise mode uses breakable
-    CUDA graphs, around which the stub's state update runs eagerly."""
-    if cudagraph_mode is None:
-        graph_kwargs: dict = {"enforce_eager": True}
-    else:
-        if CUDAGraphMode[cudagraph_mode].requires_piecewise_compilation():
-            os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "1"
-        graph_kwargs = {
-            "compilation_config": {
-                "mode": CompilationMode.NONE,
-                "cudagraph_mode": cudagraph_mode,
-            }
-        }
+    page no request holds keeps its contents."""
     # The null block, a page per row, and a page no request is given.
-    with _in_process_llm(num_gpu_blocks_override=4, **graph_kwargs) as llm:
+    with _in_process_llm(
+        num_gpu_blocks_override=4, **_graph_kwargs(cudagraph_mode)
+    ) as llm:
         runner = _runner(llm)
         resolved = runner.compilation_config.cudagraph_mode
         vocab_size = llm.llm_engine.model_config.get_vocab_size()
@@ -862,14 +1069,7 @@ def test_runner_graph_replays_each_row_on_its_own_page(cudagraph_mode):
         stub.PAGES.clear()
         stub.PROMPTS.clear()
         stub.FORWARDS.clear()
-        execute_model = runner.execute_model
-        num_steps = [0]
-
-        def counting_execute_model(*args, **kwargs):
-            num_steps[0] += 1
-            return execute_model(*args, **kwargs)
-
-        runner.execute_model = counting_execute_model
+        num_steps = _count_steps(runner)
         params = SamplingParams(temperature=0, max_tokens=MAX_TOKENS)
         outputs = llm.generate([{"prompt_token_ids": p} for p in GRAPH_PROMPTS], params)
         torch.accelerator.synchronize()
@@ -892,22 +1092,93 @@ def test_runner_graph_replays_each_row_on_its_own_page(cudagraph_mode):
         assert after[page_of[tuple(prompt)]] == expected_page, prompt
     [spare] = set(all_pages) - set(page_of.values())
     assert after[spare] == before[spare]
+    _assert_graphs_replayed(cudagraph_mode, resolved, forwards, num_steps[0])
 
-    decode_only_eager = [f for f in forwards if f[0] > 0 and f[1] == 0]
-    if cudagraph_mode is None:
-        assert decode_only_eager
-        return
-    assert resolved == RESOLVED_MODES[cudagraph_mode], resolved
-    # Unverified on hardware for breakable piecewise graphs: assumes a
-    # replayed graph runs no Python model forward.
-    assert decode_only_eager == [], (
-        "a decode-only step ran the Python model forward, so it did not "
-        f"replay a graph (resolved {resolved}, forwards {forwards})"
+
+def _expected_rows(
+    inputs: list[list[int]], vocab_size: int, *, reads_positions: bool = False
+) -> list[list[int]]:
+    """Each input's row of the input-driven stub, on a page that starts at
+    `INITIAL_TOTAL`."""
+    return stub.expected_input_driven_rows(
+        inputs,
+        vocab_size,
+        initial_total=INITIAL_TOTAL,
+        reads_positions=reads_positions,
     )
-    assert len(forwards) < num_steps[0], (
-        f"every one of {num_steps[0]} steps ran the Python model forward, so "
-        f"none replayed a graph (resolved {resolved}, forwards {forwards})"
+
+
+def _expected_page(
+    inputs: list[list[int]], *, reads_positions: bool = False
+) -> tuple[int, int]:
+    """The page of an input-driven stream after the rows of `inputs`."""
+    total = stub.expected_input_driven_sum(
+        inputs, initial_total=INITIAL_TOTAL, reads_positions=reads_positions
     )
+    return total, stub.TURN_LEN - 1
+
+
+ROW_STREAMS = {
+    "a": [[10, 20, 30], [41], [42], [43], [44], [45]],
+    "b": [[1, 2, 3], [4], [5], [6]],
+}
+"""Two input-driven streams whose later inputs, one token each, run as decode
+rows that apply deliveries, and whose rows return 0 to `ROW_BOUND` tokens."""
+
+
+# @spec PSTATE-ACC-005 PSTATE-INPUT-024
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("cudagraph_mode", [None, *GRAPH_MODES])
+def test_runner_graph_replays_input_driven_rows_on_their_own_pages(cudagraph_mode):
+    """The input-driven arm of the test above, under async scheduling. Two
+    streams on different pages apply their later inputs as deliveries in
+    decode rows that the runner graph replays, a row of a stream starting
+    while its previous row is in flight. Each row returns the tokens of the
+    stub's eager semantics for the layout it was scheduled with, which the
+    eager arm checks too, and leaves its own stream's page holding the sum of
+    that stream's inputs; the page no request holds keeps its contents."""
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH,
+        num_gpu_blocks_override=4,
+        async_scheduling=True,
+        **_graph_kwargs(cudagraph_mode),
+    ) as llm:
+        runner = _runner(llm)
+        resolved = runner.compilation_config.cudagraph_mode
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        all_pages = [1, 2, 3]
+        before = _page_values(runner, all_pages)
+        stub.PAGES.clear()
+        stub.FORWARDS.clear()
+        num_steps = _count_steps(runner)
+        driver = _CoreDriver(_engine_core(llm))
+        for name, inputs in ROW_STREAMS.items():
+            driver.open(name, inputs)
+        for name, inputs in ROW_STREAMS.items():
+            driver.run_until_reported(name, len(inputs))
+        torch.accelerator.synchronize()
+        page_of = {name: stub.PAGES[name][0][0] for name in ROW_STREAMS}
+        after = _page_values(runner, all_pages)
+        forwards, steps = list(stub.FORWARDS), num_steps[0]
+        for name in ROW_STREAMS:
+            driver.add(_close(name))
+        driver.run_until_idle()
+
+    expected = {
+        name: _expected_rows(inputs, vocab_size) for name, inputs in ROW_STREAMS.items()
+    }
+    row_lengths = {len(row) for rows in expected.values() for row in rows}
+    assert row_lengths == set(range(stub.ROW_BOUND + 1))
+    assert {name: driver.reports[name] for name in ROW_STREAMS} == expected
+    # A row of a stream was scheduled while its previous row was in flight.
+    assert any(driver.overlaps), driver.batches
+    assert len(set(page_of.values())) == len(ROW_STREAMS)
+    for name, inputs in ROW_STREAMS.items():
+        assert after[page_of[name]] == _expected_page(inputs), name
+    [spare] = set(all_pages) - set(page_of.values())
+    assert after[spare] == before[spare]
+    _assert_graphs_replayed(cudagraph_mode, resolved, forwards, steps)
 
 
 # Model-state graphs over state pages
@@ -1276,15 +1547,80 @@ with it. A deeper queue keeps a request out for more calls, so the test pins
 depth 2."""
 
 
-def _add_bi_request(driver: _CoreDriver, run: str, name: str) -> None:
+def _add_bi_request(
+    driver: _CoreDriver, run: str, name: str, streams: dict[str, list[list[int]]]
+) -> None:
     request_id = f"{run}/{name}"
     if name in BI_SINGLES:
         driver.add(_core_input(request_id, BI_SINGLES[name], resumable=False))
         return
-    driver.admit(request_id)
-    for prompt in BI_STREAMS[name]:
-        driver.send(request_id, prompt)
+    driver.open(request_id, streams[name])
     driver.add(_close(request_id))
+
+
+def _check_batch_invariant_settings(llm: LLM, async_scheduling: bool) -> None:
+    """Check and print what batch-invariant mode selected
+    (`BATCH_INVARIANT_SETTINGS`)."""
+    scheduler_config = llm.llm_engine.vllm_config.scheduler_config
+    assert scheduler_config.async_scheduling is async_scheduling
+    assert envs.VLLM_BATCH_INVARIANT
+    # Set by the worker's `init_batch_invariance`, in this process.
+    assert os.environ["VLLM_USE_AOT_COMPILE"] == "0"
+    compilation = _runner(llm).compilation_config
+    settings = {
+        "device": torch.cuda.get_device_name(),
+        "capability": torch.cuda.get_device_capability(),
+        "compilation_mode": compilation.mode,
+        "cudagraph_mode": compilation.cudagraph_mode,
+        "use_breakable_cudagraph": compilation.use_breakable_cudagraph,
+        "async_scheduling": async_scheduling,
+        "async_scheduling_depth": scheduler_config.async_scheduling_depth,
+    }
+    print(f"batch-invariant settings: {settings}")
+    assert not compilation.use_breakable_cudagraph, settings
+
+
+def _run_compositions(
+    driver: _CoreDriver,
+    runs: dict[str, dict[str, int]],
+    streams: dict[str, list[list[int]]],
+) -> dict[str, list[frozenset[str]]]:
+    """Run each of `runs` to its end, adding each request before the step the
+    run gives it, and return the batches each run scheduled."""
+    batches: dict[str, list[frozenset[str]]] = {}
+    for run, starts in runs.items():
+        pending = dict(starts)
+        first_batch = len(driver.batches)
+        for step in range(200):
+            for name in [n for n, at in pending.items() if at <= step]:
+                _add_bi_request(driver, run, name, streams)
+                del pending[name]
+            if not pending and not driver.scheduler.has_requests():
+                break
+            driver.step()
+        else:
+            raise AssertionError(f"run {run} did not finish")
+        batches[run] = driver.batches[first_batch:]
+    return batches
+
+
+def _assert_runs_shared_steps(batches: dict[str, list[frozenset[str]]]) -> None:
+    """The rows really shared steps, so each run is the batch it names, and
+    each request that joined mid-stream shared a step with the stream."""
+
+    def rows(run: str) -> list[int]:
+        return [len(batch) for batch in batches[run]]
+
+    assert max(rows("pair")) == 2
+    assert max(rows("four")) == 4
+    assert max(rows("singles")) == 3
+    assert len(set(rows("staggered"))) > 1, rows("staggered")
+    for name in ("single-b", "single", "stream-b"):
+        pair = {"staggered/stream", f"staggered/{name}"}
+        assert any(pair <= batch for batch in batches["staggered"]), (
+            name,
+            [sorted(batch) for batch in batches["staggered"]],
+        )
 
 
 # @spec PSTATE-DECL-006
@@ -1295,14 +1631,14 @@ def test_batch_invariant_mode_gives_state_requests_the_same_tokens_in_any_batch(
     async_scheduling,
 ):
     """Supplementary evidence, not an arm of PSTATE-ACC-007, which names the
-    Nemotron streaming plugin: with batch-invariant mode on, core accepts a
-    state model (PSTATE-DECL-006), and one state stream and one single state
-    request produce the same token ids alone and in batches of two, three and
-    four rows that mix streams and single requests, including rows that join
-    mid-stream, so each row stays on its own state. The stub computes exact
-    int64 sums, which no reduction order changes, so this test cannot reveal
-    a batch-variance failure. `BATCH_INVARIANT_SETTINGS` records the
-    settings."""
+    Nemotron streaming plugin and the input-driven stub: with batch-invariant
+    mode on, core accepts a state model (PSTATE-DECL-006), and one state
+    stream and one single state request produce the same token ids alone and
+    in batches of two, three and four rows that mix streams and single
+    requests, including rows that join mid-stream, so each row stays on its
+    own state. The stub computes exact int64 sums, which no reduction order
+    changes, so this test cannot reveal a batch-variance failure.
+    `BATCH_INVARIANT_SETTINGS` records the settings."""
     os.environ["VLLM_BATCH_INVARIANT"] = "1"
     with _in_process_llm(
         max_num_seqs=4,
@@ -1310,56 +1646,12 @@ def test_batch_invariant_mode_gives_state_requests_the_same_tokens_in_any_batch(
         async_scheduling=async_scheduling,
         async_scheduling_depth=2,
     ) as llm:
-        scheduler_config = llm.llm_engine.vllm_config.scheduler_config
-        assert scheduler_config.async_scheduling is async_scheduling
-        assert envs.VLLM_BATCH_INVARIANT
-        # Set by the worker's `init_batch_invariance`, in this process.
-        assert os.environ["VLLM_USE_AOT_COMPILE"] == "0"
-        compilation = _runner(llm).compilation_config
-        settings = {
-            "device": torch.cuda.get_device_name(),
-            "capability": torch.cuda.get_device_capability(),
-            "compilation_mode": compilation.mode,
-            "cudagraph_mode": compilation.cudagraph_mode,
-            "use_breakable_cudagraph": compilation.use_breakable_cudagraph,
-            "async_scheduling": async_scheduling,
-            "async_scheduling_depth": scheduler_config.async_scheduling_depth,
-        }
-        print(f"batch-invariant settings: {settings}")
-        assert not compilation.use_breakable_cudagraph, settings
+        _check_batch_invariant_settings(llm, async_scheduling)
         vocab_size = llm.llm_engine.model_config.get_vocab_size()
         driver = _CoreDriver(_engine_core(llm))
-        batches: dict[str, list[frozenset[str]]] = {}
-        for run, starts in BI_RUNS.items():
-            pending = dict(starts)
-            first_batch = len(driver.batches)
-            for step in range(200):
-                for name in [n for n, at in pending.items() if at <= step]:
-                    _add_bi_request(driver, run, name)
-                    del pending[name]
-                if not pending and not driver.scheduler.has_requests():
-                    break
-                driver.step()
-            else:
-                raise AssertionError(f"run {run} did not finish")
-            batches[run] = driver.batches[first_batch:]
+        batches = _run_compositions(driver, BI_RUNS, BI_STREAMS)
 
-    def rows(run: str) -> list[int]:
-        return [len(batch) for batch in batches[run]]
-
-    # The rows really shared steps, so each run is the batch it names.
-    assert max(rows("pair")) == 2
-    assert max(rows("four")) == 4
-    assert max(rows("singles")) == 3
-    assert len(set(rows("staggered"))) > 1, rows("staggered")
-    # Each request that joined mid-stream shared a step with the stream.
-    for name in ("single-b", "single", "stream-b"):
-        pair = {"staggered/stream", f"staggered/{name}"}
-        assert any(pair <= batch for batch in batches["staggered"]), (
-            name,
-            [sorted(batch) for batch in batches["staggered"]],
-        )
-
+    _assert_runs_shared_steps(batches)
     stream = driver.tokens("stream_alone/stream")
     single = driver.tokens("single_alone/single")
     assert stream == expected_turns(
@@ -1373,6 +1665,55 @@ def test_batch_invariant_mode_gives_state_requests_the_same_tokens_in_any_batch(
             assert driver.tokens(f"{run}/stream") == stream, run
         if "single" in starts:
             assert driver.tokens(f"{run}/single") == single, run
+
+
+ID_BI_STREAMS = {"stream": ROW_STREAMS["a"], "stream-b": ROW_STREAMS["b"]}
+
+ID_BI_RUNS: dict[str, dict[str, int]] = {
+    **BI_RUNS,
+    "staggered": {"stream": 0, "single-b": 1, "single": 2, "stream-b": 3},
+}
+"""`BI_RUNS` for the input-driven mode, in which no barrier holds a stream
+back: the stream has a row in every step while it holds an input, so a request
+that joins before any of its first six steps shares a step with it."""
+
+
+# @spec PSTATE-ACC-007 PSTATE-INPUT-024
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+def test_batch_invariant_mode_gives_input_driven_rows_the_same_tokens_in_any_batch():
+    """The input-driven arm of PSTATE-ACC-007 for the stub, under async
+    scheduling: one stream, whose later inputs are deliveries, with a row
+    scheduled while its previous row is in flight and rows that return 0 to
+    `ROW_BOUND` tokens, and one plain request return the same rows alone and in
+    batches of two, three and four rows that mix streams and plain requests,
+    including rows that join mid-stream. As in the test above, the stub's
+    exact int64 sums cannot reveal a batch-variance failure."""
+    os.environ["VLLM_BATCH_INVARIANT"] = "1"
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH,
+        max_num_seqs=4,
+        num_gpu_blocks_override=5,
+        async_scheduling=True,
+        async_scheduling_depth=2,
+    ) as llm:
+        _check_batch_invariant_settings(llm, async_scheduling=True)
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        batches = _run_compositions(driver, ID_BI_RUNS, ID_BI_STREAMS)
+
+    _assert_runs_shared_steps(batches)
+    assert any("stream_alone/stream" in ids for ids in driver.overlaps), batches
+    stream = driver.reports["stream_alone/stream"]
+    single = driver.reports["single_alone/single"]
+    assert stream == _expected_rows(ID_BI_STREAMS["stream"], vocab_size)
+    assert {len(row) for row in stream} >= {0, stub.ROW_BOUND}
+    assert single == _expected_rows([BI_SINGLES["single"]], vocab_size)
+    for run, starts in ID_BI_RUNS.items():
+        if "stream" in starts:
+            assert driver.reports[f"{run}/stream"] == stream, run
+        if "single" in starts:
+            assert driver.reports[f"{run}/single"] == single, run
 
 
 ORDINARY_PROMPTS = [
@@ -1642,3 +1983,420 @@ def test_one_token_turn_input_gives_the_output_and_page_of_a_one_token_prefill(
     assert driver.tokens("s") == expected_turns(
         [first, ONE_TOKEN_INPUT], vocab_size, initial_total=INITIAL_TOTAL
     )
+
+
+ONE_TOKEN_ROW_INPUT = [6]
+"""One token whose row, after `[10, 20, 30]` from `INITIAL_TOTAL`, returns
+`ROW_BOUND` tokens."""
+
+
+# @spec PSTATE-DECL-018
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("path", ["queued", "idle"])
+def test_one_token_delivery_gives_the_output_and_page_of_a_one_token_prefill(path):
+    """The input-driven arm of the test above: a stream's one-token second
+    input, queued behind the first or sent once the stream is idle, reaches
+    the stream's kept row as a delivery and runs as a decode row; it gives the
+    tokens and page contents of a one-token prefill. The oracle is a plain
+    request, run in one prefill row, whose prompt sums to the state the
+    stream held before the input, minus the initial value, followed by the
+    same token."""
+    first = [10, 20, 30]
+    with _in_process_llm(INPUT_DRIVEN_ARCH, enforce_eager=True) as llm:
+        runner = _runner(llm)
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        scheduler = driver.scheduler
+        stub.PAGES.clear()
+
+        driver.open("s", [first])
+        if path == "queued":
+            driver.send("s", ONE_TOKEN_ROW_INPUT)
+        driver.run_until_reported("s", 1)
+        stream = scheduler.requests["s"]
+        if path == "idle":
+            driver.run_until(
+                lambda: stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+            )
+        [[page]] = scheduler.kv_cache_manager.get_block_ids("s")
+        torch.accelerator.synchronize()
+        before = _page_values(runner, [page])[page]
+        num_forwards = len(stub.FORWARDS)
+        if path == "idle":
+            driver.send("s", ONE_TOKEN_ROW_INPUT)
+        driver.run_until_reported("s", 2)
+        torch.accelerator.synchronize()
+        after = _page_values(runner, [page])[page]
+        forwards = stub.FORWARDS[num_forwards:]
+        driver.add(_close("s"))
+        driver.run_until_idle()
+
+        oracle = _tokens_summing_to(before[0] - INITIAL_TOTAL, vocab_size)
+        driver.add(_core_input("oracle", oracle + ONE_TOKEN_ROW_INPUT, resumable=False))
+        driver.run_until_idle()
+        torch.accelerator.synchronize()
+        oracle_page = stub.PAGES["oracle"][0][0]
+        oracle_after = _page_values(runner, [oracle_page])[oracle_page]
+
+    # The input ran alone, as one decode row.
+    assert forwards == [(1, 0)]
+    assert driver.reports["s"][1] == driver.reports["oracle"][0]
+    assert after == oracle_after
+    assert driver.reports["s"] == _expected_rows(
+        [first, ONE_TOKEN_ROW_INPUT], vocab_size
+    )
+    assert len(driver.reports["s"][1]) == stub.ROW_BOUND
+
+
+# Input-driven streams
+
+
+ROW_INPUTS = [[10, 20, 30], [40, 50], [61], [70, 80], [9], [11, 12, 13]]
+"""A first input and later inputs of one to three tokens, which run as decode
+and prefill rows that apply deliveries; their rows return 0, 1, 2 and 3
+tokens whether the stub reads positions or not."""
+
+
+def _run_row_inputs(
+    async_scheduling: bool, reads_positions: bool
+) -> tuple[_CoreDriver, tuple[int, int], int]:
+    """Stream `ROW_INPUTS`, all sent before the first step, and return the
+    driver, the stream's page once every row has reported, and the vocabulary
+    size."""
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH,
+        hf_overrides={"stub_reads_positions": reads_positions},
+        async_scheduling=async_scheduling,
+    ) as llm:
+        runner = _runner(llm)
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        driver.open("s", ROW_INPUTS)
+        driver.run_until_reported("s", len(ROW_INPUTS))
+        torch.accelerator.synchronize()
+        [[page]] = driver.scheduler.kv_cache_manager.get_block_ids("s")
+        values = _page_values(runner, [page])[page]
+        driver.add(_close("s"))
+        driver.run_until_idle()
+    return driver, values, vocab_size
+
+
+# @spec PSTATE-INPUT-021 PSTATE-INPUT-022 PSTATE-REPORT-006 PSTATE-ASYNC-003
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_input_driven_rows_read_the_layout_delivered_in_their_own_step(
+    async_scheduling,
+):
+    """Each input of a stream reaches the model in one row, in order, and the
+    row returns the tokens the stub gives for the layout delivered in that
+    row's step, trimmed to the row's count of 0 to `ROW_BOUND`: a delivery
+    left to a later step, or a page reinitialized at a promotion or a
+    delivery, shifts every later row. The page then holds the sum of every
+    input from the initial value, each applied once."""
+    driver, page, vocab_size = _run_row_inputs(async_scheduling, False)
+    expected = _expected_rows(ROW_INPUTS, vocab_size)
+    assert {len(row) for row in expected} == set(range(stub.ROW_BOUND + 1))
+    assert driver.reports["s"] == expected
+    assert sum("s" in batch for batch in driver.batches) == len(ROW_INPUTS)
+    # Under async scheduling, a row was scheduled while the previous one ran.
+    assert any("s" in ids for ids in driver.overlaps) is async_scheduling
+    assert page == _expected_page(ROW_INPUTS)
+
+
+# @spec PSTATE-INPUT-025 PSTATE-HIST-004
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_input_driven_rows_read_positions_that_continue_across_deliveries(
+    async_scheduling,
+):
+    """With the stub reading positions, each row's tokens and the page depend
+    on the absolute position of every input token, so each delivery carries
+    the offset by which promotion grew `position_offset`, and the row adds it
+    to the positions of its compacted layout."""
+    driver, page, vocab_size = _run_row_inputs(async_scheduling, True)
+    assert driver.reports["s"] == _expected_rows(
+        ROW_INPUTS, vocab_size, reads_positions=True
+    )
+    assert page == _expected_page(ROW_INPUTS, reads_positions=True)
+
+
+# @spec PSTATE-INPUT-023 PSTATE-ACC-008 PSTATE-PRES-009 PSTATE-PAGE-001
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_input_driven_stream_keeps_its_rows_and_page_through_deliveries_and_idle(
+    async_scheduling,
+):
+    """Five inputs in three bursts, the stream idle after each. The worker adds
+    and removes the stream's model-state row once; at every idle period the
+    stream keeps its worker row, its block-table entry, its block id and its
+    page addresses, and the pool cannot hand the page out. A plain request
+    beside the stream gets another page, and the stream's page goes to
+    another request only after the stream's terminal finish. The page sum
+    continues from the initial value through every promotion and delivery."""
+    bursts = [ROW_INPUTS[:1], ROW_INPUTS[1:3], ROW_INPUTS[3:5]]
+    with _in_process_llm(INPUT_DRIVEN_ARCH, async_scheduling=async_scheduling) as llm:
+        runner = _runner(llm)
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        scheduler = driver.scheduler
+        stub.PAGES.clear()
+        num_events = len(stub.EVENTS)
+        driver.admit("s")
+        stream = scheduler.requests["s"]
+        held = []
+        num_sent = 0
+        for burst in bursts:
+            for prompt in burst:
+                driver.send("s", prompt)
+            num_sent += len(burst)
+            driver.run_until_reported("s", num_sent)
+            driver.run_until(
+                lambda: stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+            )
+            [[page]] = scheduler.kv_cache_manager.get_block_ids("s")
+            _assert_page_held(scheduler, "s", page)
+            row = _worker_row(runner, "s")
+            held.append((page, _page_addresses(runner, page), row))
+        torch.accelerator.synchronize()
+        values = _page_values(runner, [page])[page]
+
+        driver.add(_core_input("beside", [1, 2, 3], resumable=False))
+        driver.run_until_reported("beside", 1)
+        driver.add(_close("s"))
+        driver.run_until_idle()
+        events = [e for e in stub.EVENTS[num_events:] if e[1:] == ("s",)]
+        pages = {req_id: list(entries) for req_id, entries in stub.PAGES.items()}
+        # Two requests take both pages, so one of them takes the stream's.
+        driver.add(_core_input("after-0", [4, 5], resumable=False))
+        driver.add(_core_input("after-1", [6, 7], resumable=False))
+        driver.run_until_idle()
+        after = {stub.PAGES[r][0][0] for r in ("after-0", "after-1")}
+
+    inputs = [prompt for burst in bursts for prompt in burst]
+    assert driver.reports["s"] == _expected_rows(inputs, vocab_size)
+    assert values == _expected_page(inputs)
+    assert events == [("add", "s"), ("remove", "s")]
+    assert len(set(held)) == 1, held
+    [(page, addresses, (_, table_entry))] = set(held)
+    assert table_entry == page
+    assert pages["s"] == [(page, addresses, 0)]
+    assert pages["beside"][0][0] != page
+    assert page in after
+
+
+FAIL_INPUTS = [[10, 20, 30], [40, stub.FAIL_TOKEN], [50], [60, 70]]
+"""A row that fails through its flag, behind a row that reports and ahead of
+two inputs whose rows a batch queue of depth 3 launches before core collects
+the failure."""
+
+
+# @spec PSTATE-FAIL-005 PSTATE-FAIL-009 PSTATE-ASYNC-008
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
+    """The failing row marks the stream's page; the rows of the two inputs
+    behind it, launched before core collects the failure, read the mark and
+    neither commit nor emit. The stream ends with an error after the report
+    of its first input, and its page holds that input's sum and the mark."""
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH, async_scheduling=True, async_scheduling_depth=3
+    ) as llm:
+        runner = _runner(llm)
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        stub.PAGES.clear()
+        driver.open("s", FAIL_INPUTS)
+        driver.run_until(lambda: "s" in driver.terminals)
+        driver.run_until_idle()
+        torch.accelerator.synchronize()
+        [(page, _, _)] = stub.PAGES["s"]
+        values = _page_values(runner, [page])[page]
+
+    [row] = _expected_rows(FAIL_INPUTS[:1], vocab_size)
+    # Every input got one row: core collected the failure only after it had
+    # launched the rows of both later inputs.
+    assert sum("s" in batch for batch in driver.batches) == len(FAIL_INPUTS)
+    assert driver.reports["s"] == [row]
+    assert driver.published("s") == row
+    assert driver.terminals["s"].finish_reason == FinishReason.ERROR
+    assert values == (_expected_page(FAIL_INPUTS[:1])[0], stub.FAILED)
+
+
+FAILING_STREAMS = {
+    "a": [[10, 20, 30], [41], [42], [43]],
+    "b": [[1, 2, 3], [stub.FAIL_TOKEN], [44], [45]],
+}
+"""Two streams whose later inputs run as decode rows; the second row of `b`
+fails through its flag."""
+
+
+# @spec PSTATE-FAIL-007 PSTATE-FAIL-008
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("cudagraph_mode", [None, "FULL_DECODE_ONLY"])
+def test_failure_status_reaches_only_the_row_and_step_that_failed(cudagraph_mode):
+    """Under async scheduling, `b`'s failing row runs beside a row of `a` in a
+    step that core launched while the step holding `b`'s first row was in
+    flight. Each step takes the next of `max_concurrent_batches` status
+    buffers, round-robin in launch order, so `b`'s first row gets its report
+    and only the failing row ends `b`, with an error, while every row of `a`
+    gets its report. Under `FULL_DECODE_ONLY` the decode rows, the failing one
+    included, run in a replayed graph."""
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH, async_scheduling=True, **_graph_kwargs(cudagraph_mode)
+    ) as llm:
+        runner = _runner(llm)
+        resolved = runner.compilation_config.cudagraph_mode
+        num_slots = llm.llm_engine.vllm_config.max_concurrent_batches
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        stub.FORWARDS.clear()
+        stub.STATUS_SLOTS.clear()
+        num_steps = _count_steps(runner)
+        driver = _CoreDriver(_engine_core(llm))
+        for name, inputs in FAILING_STREAMS.items():
+            driver.open(name, inputs)
+        driver.add(_close("a"))
+        driver.run_until(lambda: not driver.scheduler.requests)
+        driver.run_until_idle()
+        forwards, steps = list(stub.FORWARDS), num_steps[0]
+        slots = list(stub.STATUS_SLOTS)
+
+    failing_step = [i for i, batch in enumerate(driver.batches) if "b" in batch][1]
+    assert "b" in driver.overlaps[failing_step], driver.batches
+    assert "a" in driver.batches[failing_step]
+    assert driver.reports["b"] == _expected_rows(FAILING_STREAMS["b"][:1], vocab_size)
+    assert driver.terminals["b"].finish_reason == FinishReason.ERROR
+    assert driver.reports["a"] == _expected_rows(FAILING_STREAMS["a"], vocab_size)
+    assert set(slots) == set(range(num_slots))
+    assert all(
+        (later - earlier) % num_slots == 1
+        for earlier, later in itertools.pairwise(slots)
+    ), slots
+    _assert_graphs_replayed(cudagraph_mode, resolved, forwards, steps)
+
+
+BOUND_ROW_INPUT = [10, 20, 32]
+"""An input whose row, from `INITIAL_TOTAL`, returns exactly `ROW_BOUND`
+tokens."""
+
+
+def _finish(output: EngineCoreOutput) -> tuple[FinishReason | None, str | None]:
+    """An output's finish reason and its error's code."""
+    return output.finish_reason, output.error.code if output.error else None
+
+
+# @spec PSTATE-DECL-023 PSTATE-FAIL-014
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+def test_row_over_the_bound_ends_its_request_with_row_bound_exceeded():
+    """A row that needs more tokens than the bound reports itself failed with
+    a count above it. Its stream ends with `row_bound_exceeded` after the
+    report of the input before it, whose row returned all `ROW_BOUND` of its
+    tokens, and a plain request ends the same way; core publishes no token of
+    the failed row or of a later row."""
+    inputs = [BOUND_ROW_INPUT, [40, stub.OVERFLOW_FLAGGED], [50]]
+    with _in_process_llm(INPUT_DRIVEN_ARCH, async_scheduling=True) as llm:
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        driver.open("s", inputs)
+        driver.add(_core_input("plain", [1, 2, stub.OVERFLOW_FLAGGED], resumable=False))
+        driver.run_until(lambda: not driver.scheduler.requests)
+        driver.run_until_idle()
+
+    [row] = _expected_rows(inputs[:1], vocab_size)
+    assert len(row) == stub.ROW_BOUND
+    assert driver.reports["s"] == [row]
+    assert driver.published("s") == row
+    exceeded = (FinishReason.ERROR, "row_bound_exceeded")
+    assert _finish(driver.terminals["s"]) == exceeded
+    [finished] = [output for output in driver.outputs["plain"] if output.finished]
+    assert _finish(finished) == exceeded
+    assert driver.published("plain") == []
+
+
+# @spec PSTATE-PAGE-008 PSTATE-FAIL-014
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+def test_page_of_a_stream_ended_with_rows_in_flight_is_fresh_for_its_next_owner():
+    """A row whose count exceeds the bound without the model's flag ends its
+    stream with `row_bound_exceeded` while the rows of the two inputs behind
+    it, which still write the page, are in flight. Core drops their outputs,
+    and each of the two plain requests that then take both pages, one of them
+    the stream's, returns the row of a page that holds the initial values."""
+    inputs = [BOUND_ROW_INPUT, [40, stub.OVERFLOW_UNFLAGGED], [50], [60, 70]]
+    singles = {"next-0": [7, 8, 9], "next-1": [13, 14, 15, 16]}
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH, async_scheduling=True, async_scheduling_depth=3
+    ) as llm:
+        vocab_size = llm.llm_engine.model_config.get_vocab_size()
+        driver = _CoreDriver(_engine_core(llm))
+        stub.PAGES.clear()
+        driver.open("s", inputs)
+        driver.run_until(lambda: "s" in driver.terminals)
+        for name, prompt in singles.items():
+            driver.add(_core_input(name, prompt, resumable=False))
+        driver.run_until_idle()
+        [(page, _, _)] = stub.PAGES["s"]
+        next_pages = {stub.PAGES[name][0][0] for name in singles}
+
+    # The rows of both later inputs were launched before core collected the
+    # overflow.
+    assert sum("s" in batch for batch in driver.batches) == len(inputs)
+    assert _finish(driver.terminals["s"]) == (FinishReason.ERROR, "row_bound_exceeded")
+    assert driver.published("s") == _expected_rows(inputs[:1], vocab_size)[0]
+    assert page in next_pages
+    assert {name: driver.reports[name] for name in singles} == {
+        name: _expected_rows([prompt], vocab_size) for name, prompt in singles.items()
+    }
+
+
+NUM_DELIVERIES = 2_000
+
+
+# @spec PSTATE-HIST-012
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+def test_worker_retains_one_layout_of_an_input_driven_row_over_many_deliveries():
+    """Over 2,000 deliveries of 1 to 24 tokens, with up to `MAX_PENDING`
+    inputs queued behind the held one, the worker's request state, which
+    holds the row's layout and the staging lists between `update_requests`
+    and `apply_write`, retains no more bytes than over its first cycle of
+    input lengths. The stub declares that it reads no positions, so core
+    bounds the stream's positions by its largest layout rather than by all its
+    inputs. It takes no multimodal input, so the worker has no encoder cache to
+    measure."""
+    # Imported here: the worker tests' module imports skip every test of a
+    # module that imports them on a host without CUDA.
+    from tests.v1.worker.test_persistent_state_worker import (
+        MAX_PENDING,
+        _check_bounded,
+        _input_len,
+        retained_bytes,
+    )
+
+    arch = _InputDrivenPositionFreeStub.__name__
+    ModelRegistry.register_model(arch, _InputDrivenPositionFreeStub)
+    num_inputs = NUM_DELIVERIES + 1
+    sizes: dict[str, list[int]] = {"request state": []}
+    with _in_process_llm(arch) as llm:
+        runner = _runner(llm)
+        assert runner.encoder_cache is None
+        driver = _CoreDriver(_engine_core(llm))
+        driver.admit("s")
+        num_sent = 0
+        for _ in range(2 * num_inputs):
+            num_reported = len(driver.reports.get("s", []))
+            if num_reported == num_inputs:
+                break
+            while num_sent < min(num_inputs, num_reported + MAX_PENDING + 1):
+                driver.send("s", [1 + num_sent % 50] * _input_len(num_sent))
+                num_sent += 1
+            driver.step()
+            sizes["request state"].append(retained_bytes(runner.req_states))
+        else:
+            raise AssertionError(f"{num_reported} of {num_inputs} inputs reported")
+    _check_bounded(sizes)

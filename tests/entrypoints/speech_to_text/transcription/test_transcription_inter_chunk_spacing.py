@@ -5,7 +5,8 @@ serving (mocked).
 
 Unit tests cover the helper and `SupportsTranscription.no_space_languages`.
 Integration-style tests exercise `OpenAIServingTranscription` streaming and
-`create_transcription` without loading a model.
+`create_transcription` without loading a model, and the speech-to-text routes
+of an input-driven model, which send a whole file as one stream.
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from vllm.config import ModelConfig
 from vllm.config.speech_to_text import SpeechToTextConfig
+from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
@@ -29,16 +32,26 @@ from vllm.entrypoints.speech_to_text.base.serving import (
 from vllm.entrypoints.speech_to_text.transcription.protocol import (
     TranscriptionRequest,
     TranscriptionResponse,
+    TranscriptionResponseDiarized,
 )
 from vllm.entrypoints.speech_to_text.transcription.serving import (
     OpenAIServingTranscription,
 )
+from vllm.entrypoints.speech_to_text.translation.protocol import TranslationRequest
+from vllm.entrypoints.speech_to_text.translation.serving import (
+    OpenAIServingTranslation,
+)
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TokensInput, tokens_input
 from vllm.model_executor.models.interfaces import (
+    DiarizedTranscriptionSegment,
+    StreamingDiarizedTranscriptParser,
     StreamingTranscriptionPostProcessor,
     SupportsTranscription,
 )
 from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 # --- Unit: helper + protocol -------------------------------------------------
 
@@ -159,7 +172,9 @@ class _StubTranscriptionModel:
         return StreamingTranscriptionPostProcessor
 
 
-def _request_output(text: str, finish_reason: str | None = "stop") -> RequestOutput:
+def _request_output(
+    text: str, finish_reason: str | None = "stop", *, finished: bool = True
+) -> RequestOutput:
     return RequestOutput(
         request_id="rid",
         prompt=None,
@@ -175,7 +190,7 @@ def _request_output(text: str, finish_reason: str | None = "stop") -> RequestOut
                 finish_reason=finish_reason,
             )
         ],
-        finished=True,
+        finished=finished,
     )
 
 
@@ -395,3 +410,383 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
         assert not isinstance(out_zh, ErrorResponse)
         assert isinstance(out_zh, TranscriptionResponse)
         assert out_zh.text == "你好世界"
+
+
+# --- Integration: input-driven model, one stream per file --------------------
+
+_BASE_SERVING = "vllm.entrypoints.speech_to_text.base.serving"
+_ROUTES: dict[type[SpeechToTextBaseServing], tuple[type, str]] = {
+    OpenAIServingTranscription: (TranscriptionRequest, "create_transcription"),
+    OpenAIServingTranslation: (TranslationRequest, "create_translation"),
+}
+_SERVING_CLASSES = pytest.mark.parametrize(
+    "serving_cls", [OpenAIServingTranscription, OpenAIServingTranslation]
+)
+
+
+class _StubInputDrivenModel(_StubTranscriptionModel):
+    """`_StubTranscriptionModel` with every response format and language
+    detection; `post_process_output` brackets the text it receives."""
+
+    supports_segment_timestamp = True
+    supports_diarized_transcription = True
+    supports_explicit_language_detection = True
+
+    @classmethod
+    def post_process_output(cls, text: str, model_config) -> str:
+        return f"[{text}]"
+
+    @classmethod
+    def parse_diarized_transcript(
+        cls, text: str, model_config
+    ) -> list[DiarizedTranscriptionSegment]:
+        return [
+            DiarizedTranscriptionSegment(start=0.0, end=1.0, speaker="A", text=text)
+        ]
+
+    @classmethod
+    def get_streaming_diarized_parser_cls(
+        cls,
+    ) -> type[StreamingDiarizedTranscriptParser]:
+        return StreamingDiarizedTranscriptParser
+
+    @classmethod
+    def validate_language(cls, language: str | None) -> str | None:
+        return language
+
+    @classmethod
+    def get_language_detection_prompt(cls, audio, stt_config) -> dict:
+        return {"prompt": "detect"}
+
+    @classmethod
+    def get_language_token_ids(cls, tokenizer) -> list[int]:
+        return [1]
+
+    @classmethod
+    def parse_language_detection_output(cls, token_ids, tokenizer) -> str:
+        return "en"
+
+    @classmethod
+    def get_generation_prompt(cls, stt_params) -> dict:
+        return {"prompt": "chunk"}
+
+
+def _refuse_logprobs(sampling_params: SamplingParams) -> None:
+    if sampling_params.logprobs is not None:
+        raise VLLMValidationError(
+            "logprobs is not supported for this model", parameter="logprobs"
+        )
+
+
+class _InputDrivenEngine:
+    """Stands in for `AsyncLLM.generate` of an input-driven model.
+
+    A stream gets, per input and in order, a completion report (`"stop"`,
+    request not finished) and, once its generator ends, a terminal output
+    without text; a plain request gets one finished output. Like `AsyncLLM`,
+    it refuses `logprobs` for the model (PSTATE-DECL-024).
+
+    Args:
+        texts: The text of each input's report, or of each plain request.
+        terminal_reason: The finish reason of the stream's terminal output.
+
+    """
+
+    def __init__(self, texts: list[str], terminal_reason: str = "stop") -> None:
+        self.texts = texts
+        self.terminal_reason = terminal_reason
+        self.calls: list[tuple[object, SamplingParams, str]] = []
+        self.inputs: list[StreamingInput] = []
+        self.ended = False
+        self._num_plain = 0
+
+    def generate(
+        self, prompt, sampling_params: SamplingParams, request_id: str, **kwargs
+    ) -> AsyncGenerator[RequestOutput, None]:
+        self.calls.append((prompt, sampling_params, request_id))
+        if isinstance(prompt, AsyncGenerator):
+            return self._stream(prompt, sampling_params)
+        self._num_plain += 1
+        return self._plain(self._num_plain - 1, sampling_params)
+
+    async def _stream(
+        self, inputs: AsyncGenerator[StreamingInput, None], params: SamplingParams
+    ) -> AsyncGenerator[RequestOutput, None]:
+        _refuse_logprobs(params)
+        async for item in inputs:
+            self.inputs.append(item)
+            yield _request_output(self.texts[len(self.inputs) - 1], finished=False)
+        self.ended = True
+        yield _request_output("", self.terminal_reason)
+
+    async def _plain(
+        self, index: int, params: SamplingParams
+    ) -> AsyncGenerator[RequestOutput, None]:
+        _refuse_logprobs(params)
+        yield _request_output(self.texts[index] if index < len(self.texts) else "")
+
+
+def _input_driven_serving(
+    serving_cls: type[SpeechToTextBaseServing], engine: _InputDrivenEngine
+) -> SpeechToTextBaseServing:
+    engine_client = MagicMock()
+    engine_client.model_config = MagicMock()
+    engine_client.model_config.get_diff_sampling_param.return_value = {
+        "max_tokens": 256,
+        "temperature": 0.0,
+    }
+    engine_client.model_config.max_model_len = 8192
+    engine_client.model_config.is_encoder_decoder = False
+    engine_client.model_config.has_persistent_state = True
+    engine_client.model_config.persistent_state_stream_mode = "input_driven"
+    engine_client.model_config.persistent_state_max_row_output_tokens = 3
+    engine_client.errored = False
+    engine_client.generate = engine.generate
+
+    models = MagicMock(spec=OpenAIServingModels)
+    models.lora_requests = {}
+    models.is_base_model.return_value = True
+
+    with (
+        patch(
+            "vllm.model_executor.model_loader.get_model_cls",
+            return_value=_StubInputDrivenModel,
+        ),
+        patch(f"{_BASE_SERVING}.get_tokenizer", return_value=MagicMock()),
+    ):
+        return serving_cls(engine_client, models, request_logger=None)
+
+
+def _preprocess_into_two_chunks(
+    serving: SpeechToTextBaseServing, monkeypatch: pytest.MonkeyPatch
+) -> list[TokensInput]:
+    """Make `serving` preprocess any file into two chunk prompts."""
+    chunk_prompts = [tokens_input([11]), tokens_input([12])]
+    monkeypatch.setattr(
+        serving,
+        "_preprocess_speech_to_text",
+        AsyncMock(return_value=(chunk_prompts, 10.0, [0.0, 5.0])),
+    )
+    return chunk_prompts
+
+
+async def _create(
+    serving: SpeechToTextBaseServing, *, language: str | None = "en", **fields
+):
+    """Send a request with `fields` to the route that `serving` serves."""
+    request_cls, method = _ROUTES[type(serving)]
+    request = request_cls.model_construct(
+        file=MagicMock(), model="stub-model", language=language, **fields
+    )
+    return await getattr(serving, method)(b"\x00\x00", request, raw_request=None)
+
+
+async def _sse_body(response) -> str:
+    assert not isinstance(response, ErrorResponse)
+    return "".join([line async for line in response])
+
+
+def _sse_events(sse_body: str) -> list[dict]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in sse_body.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+
+
+def _sse_finish_reasons(sse_body: str) -> list[str | None]:
+    """Return `choices[0].finish_reason` of each streamed chunk with a choice."""
+    return [
+        event["choices"][0].get("finish_reason")
+        for event in _sse_events(sse_body)
+        if event.get("choices")
+    ]
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_file_is_one_stream_of_its_chunk_prompts(
+    serving_cls, monkeypatch
+):
+    """The route sends a file as one `generate` call whose `DELTA` stream
+    yields the chunk prompts in order and then ends, and no plain request."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(serving_cls, engine)
+    chunk_prompts = _preprocess_into_two_chunks(serving, monkeypatch)
+
+    await _create(serving, stream=False, response_format="json")
+
+    assert len(engine.calls) == 1
+    prompt, sampling_params, _ = engine.calls[0]
+    assert isinstance(prompt, AsyncGenerator)
+    assert all(isinstance(item, StreamingInput) for item in engine.inputs)
+    assert [item.prompt for item in engine.inputs] == chunk_prompts
+    assert engine.ended
+    assert sampling_params.output_kind == RequestOutputKind.DELTA
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.parametrize("response_format", ["text", "json"])
+@pytest.mark.asyncio
+async def test_input_driven_file_post_processes_the_unseparated_text_once(
+    serving_cls, response_format, monkeypatch
+):
+    """Without `stream`, the outputs' texts join with no separator and
+    `post_process_output` runs once, on the joined text."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = await _create(serving, stream=False, response_format=response_format)
+
+    assert response.text == "[hello world]"
+
+
+# @spec PSTATE-INPUT-029
+@pytest.mark.asyncio
+async def test_input_driven_diarized_file_parses_the_raw_text_once(monkeypatch):
+    """Without `stream`, `diarized_json` parses the outputs' raw texts, joined
+    with no separator, once."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = await _create(serving, stream=False, response_format="diarized_json")
+
+    assert isinstance(response, TranscriptionResponseDiarized)
+    assert [segment.text for segment in response.segments] == ["hello world"]
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_stream_passes_every_output_to_one_post_processor(
+    serving_cls, monkeypatch
+):
+    """With `stream`, one streaming post-processor sees each output's text in
+    order, with `finished` only for the output that finishes the request."""
+    deltas_per_processor: list[list[tuple[str, bool]]] = []
+
+    class RecordingPostProcessor(StreamingTranscriptionPostProcessor):
+        def __init__(self) -> None:
+            self.deltas: list[tuple[str, bool]] = []
+            deltas_per_processor.append(self.deltas)
+
+        def process_delta(self, text_delta: str, finished: bool) -> str:
+            self.deltas.append((text_delta, finished))
+            return text_delta
+
+    monkeypatch.setattr(
+        _StubInputDrivenModel,
+        "get_streaming_post_processor_cls",
+        classmethod(lambda cls: RecordingPostProcessor),
+    )
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    sse = await _sse_body(await _create(serving, stream=True, response_format="json"))
+
+    assert deltas_per_processor == [[("hello", False), (" world", False), ("", True)]]
+    assert "".join(_sse_delta_contents(sse)) == "hello world"
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.parametrize("terminal_reason", ["stop", "length"])
+@pytest.mark.asyncio
+async def test_input_driven_stream_sends_finish_reason_only_with_finishing_output(
+    serving_cls, terminal_reason, monkeypatch
+):
+    """Completion reports show `"stop"` but do not finish the request, so the
+    route sends one `finish_reason`, that of the output that finishes it."""
+    engine = _InputDrivenEngine(["hello", " world"], terminal_reason=terminal_reason)
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    sse = await _sse_body(await _create(serving, stream=True, response_format="json"))
+
+    assert _sse_finish_reasons(sse) == [None, None, terminal_reason]
+
+
+# @spec PSTATE-INPUT-029
+@pytest.mark.asyncio
+async def test_input_driven_diarized_stream_parses_the_raw_text_once(monkeypatch):
+    """With `stream`, `diarized_json` feeds each output's raw text to one
+    streaming parser and finishes it once, after the finishing output."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    sse = await _sse_body(
+        await _create(serving, stream=True, response_format="diarized_json")
+    )
+
+    segment_texts = [
+        event["text"]
+        for event in _sse_events(sse)
+        if event.get("type") == "transcript.text.segment"
+    ]
+    assert segment_texts == ["hello world"]
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_language_detection_stays_a_plain_request(
+    serving_cls, monkeypatch
+):
+    """A request that names no language detects it with a plain request, then
+    sends the file as one stream."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(serving_cls, engine)
+    audio = np.zeros(16000, dtype=np.float32)
+    monkeypatch.setattr(
+        serving,
+        "_decode_and_chunk_speech_async",
+        AsyncMock(return_value=([audio, audio], 2.0)),
+    )
+    monkeypatch.setattr(
+        serving.renderer,
+        "render_cmpl_async",
+        AsyncMock(return_value=[tokens_input([11]), tokens_input([12])]),
+    )
+
+    await _create(serving, language=None, stream=False, response_format="json")
+
+    assert [isinstance(prompt, AsyncGenerator) for prompt, _, _ in engine.calls] == [
+        False,
+        True,
+    ]
+    detect_prompt, _, detect_request_id = engine.calls[0]
+    assert detect_prompt == {"prompt": "detect"}
+    assert detect_request_id.endswith("-lang_detect")
+
+
+# @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_verbose_json_is_refused_through_its_logprobs(
+    serving_cls, monkeypatch
+):
+    """`verbose_json` sets `logprobs` on the file's stream, which the model
+    refuses; the refusal reaches the caller with the field's message."""
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    # The API server maps a raised `VLLMValidationError` to HTTP 400, as it
+    # sends an `ErrorResponse`; the route may take either path.
+    try:
+        response = await _create(serving, stream=False, response_format="verbose_json")
+    except VLLMValidationError as e:
+        message = str(e)
+    else:
+        assert isinstance(response, ErrorResponse)
+        message = response.error.message
+
+    assert "logprobs is not supported for this model" in message
+    assert len(engine.calls) == 1
+    assert engine.calls[0][1].logprobs == 1

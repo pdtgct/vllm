@@ -5,6 +5,11 @@
 A state group is a KV cache group whose manager config is not recomputable. The
 scheduler fixtures below hold one state group, or one attention group and one
 state group for a hybrid model.
+
+`STATE_FACTS` declares the turn stream mode, so the barrier, park, fold and
+compaction tests here describe turn streams. `INPUT_DRIVEN_FACTS` and the row
+helpers below serve the input-driven stream tests in the sibling
+`test_persistent_state_input_driven_*` files.
 """
 
 import math
@@ -21,8 +26,9 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -41,10 +47,10 @@ REPEATS = RepetitionDetectionParams(max_pattern_size=1, min_count=2)
 """Ends a turn once one token is sampled twice in a row."""
 
 
-def state_layer() -> KVCacheLayerConfig:
+def state_layer(max_model_len: int = MAX_MODEL_LEN) -> KVCacheLayerConfig:
     """One page holds a request for its whole length (PSTATE-DECL-015)."""
     spec = MambaSpec(
-        block_size=MAX_MODEL_LEN,
+        block_size=max_model_len,
         shapes=((1,),),
         dtypes=(torch.int64,),
         mamba_type=MambaAttentionBackendEnum.PERSISTENT_STATE,
@@ -66,8 +72,20 @@ STATE_FACTS = {
     "persistent_state_accepts_synthetic_warmup": True,
     "persistent_state_resumable_stops": frozenset({"eos"}),
     "persistent_state_chunked_prefill": False,
+    "persistent_state_stream_mode": "turn",
+    "persistent_state_max_row_output_tokens": None,
 }
 """The `SupportsPersistentState` defaults, as `ModelConfig` exposes them."""
+
+ROW_BOUND = 3
+INPUT_DRIVEN_FACTS = {
+    "persistent_state_stream_mode": "input_driven",
+    "persistent_state_max_row_output_tokens": ROW_BOUND,
+}
+"""A model whose rows each return 0 to `ROW_BOUND` tokens (PSTATE-DECL-019)."""
+
+INPUT_COMPLETE = 5
+"""The wire value of `FinishReason.INPUT_COMPLETE` (PSTATE-REPORT-001)."""
 
 
 def declare_state_facts(monkeypatch: pytest.MonkeyPatch, **facts: object) -> None:
@@ -82,9 +100,12 @@ def make_scheduler(
     *,
     hybrid: bool = False,
     max_num_seqs: int = 2,
+    max_model_len: int = MAX_MODEL_LEN,
     facts: dict[str, object] | None = None,
     **kwargs,
 ):
+    """A state-model scheduler; `kwargs` go to `create_scheduler`, for example
+    `async_scheduling` or the token budget `max_num_scheduled_tokens`."""
     facts = {**STATE_FACTS, **(facts or {})}
     declare_state_facts(monkeypatch, **facts)
     # @spec PSTATE-DECL-016: chunked prefill only under the declaration.
@@ -93,20 +114,20 @@ def make_scheduler(
     )
     if hybrid:
         kwargs["kv_cache_layer_config"] = attention_layer()
-        kwargs["mamba_layer_config"] = state_layer()
+        kwargs["mamba_layer_config"] = state_layer(max_model_len)
     else:
-        kwargs["kv_cache_layer_config"] = state_layer()
+        kwargs["kv_cache_layer_config"] = state_layer(max_model_len)
     return create_scheduler(
         max_num_seqs=max_num_seqs,
-        max_model_len=MAX_MODEL_LEN,
-        block_size=math.lcm(BLOCK_SIZE, MAX_MODEL_LEN),
+        max_model_len=max_model_len,
+        block_size=math.lcm(BLOCK_SIZE, max_model_len),
         **kwargs,
     )
 
 
 def stream_input(
     req_id: str,
-    num_tokens: int,
+    prompt: int | list[int],
     *,
     resumable: bool = True,
     continuation: bool = False,
@@ -115,15 +136,20 @@ def stream_input(
     repetition_detection: RepetitionDetectionParams | None = None,
     **kwargs,
 ) -> Request:
+    """An input of the stream `req_id`: `prompt` is its token ids, or its length
+    for that many zeros."""
     params = SamplingParams(
         max_tokens=max_tokens,
         stop_token_ids=stop_token_ids,
         repetition_detection=repetition_detection,
         output_kind=RequestOutputKind.DELTA,
     )
+    if not isinstance(prompt, int):
+        kwargs["prompt_token_ids_list"] = [list(prompt)]
+        prompt = len(prompt)
     (request,) = create_requests(
         num_requests=1,
-        num_tokens=num_tokens,
+        num_tokens=prompt,
         req_ids=[req_id],
         block_size=BLOCK_SIZE,
         sampling_params=params,
@@ -134,9 +160,9 @@ def stream_input(
     return request
 
 
-def update(req_id: str, num_tokens: int, **kwargs) -> Request:
+def update(req_id: str, prompt: int | list[int], **kwargs) -> Request:
     """An input that continues the stream `req_id`."""
-    return stream_input(req_id, num_tokens, continuation=True, **kwargs)
+    return stream_input(req_id, prompt, continuation=True, **kwargs)
 
 
 def close(req_id: str) -> Request:
@@ -213,6 +239,114 @@ def finished_output(outputs, req_id: str):
 def new_request_data(output, req_id: str):
     [data] = [r for r in output.scheduled_new_reqs if r.req_id == req_id]
     return data
+
+
+# Input-driven streams
+
+
+def open_input_driven(
+    scheduler,
+    req_id: str,
+    *inputs: int | list[int] | Request,
+    admitted: bool = True,
+) -> Request:
+    """Open the stream `req_id` with its first input and queue the rest.
+
+    Args:
+        scheduler: A scheduler made with `INPUT_DRIVEN_FACTS`.
+        req_id: The stream's request id.
+        *inputs: Each input as a `Request`, its token ids or its length.
+        admitted: Admit the stream with `admit_stream` and send the first input
+            as a continuation; otherwise open it with the first input.
+
+    Returns:
+        The request the scheduler holds for the stream.
+
+    """
+    assert inputs
+    if admitted:
+        assert scheduler.admit_stream(admission_request(req_id)) is None
+    for i, data in enumerate(inputs):
+        if isinstance(data, Request):
+            scheduler.add_request(data)
+        elif i == 0 and not admitted:
+            scheduler.add_request(stream_input(req_id, data))
+        else:
+            scheduler.add_request(update(req_id, data))
+    return scheduler.requests[req_id]
+
+
+def rows_runner_output(
+    output,
+    rows: dict[str, list[int]],
+    *,
+    failed: set[str] | None = None,
+    overflow: set[str] | None = None,
+) -> ModelRunnerOutput:
+    """The runner's output for the scheduled step `output`: each scheduled
+    request's row returns the tokens `rows` gives it, none if absent.
+
+    Args:
+        output: The `SchedulerOutput` the rows ran.
+        rows: Row tokens by request id, 0 to `ROW_BOUND` of them.
+        failed: The ids of `failed_req_ids`.
+        overflow: The ids of `row_bound_exceeded_req_ids`; pass it only to a
+            build whose `ModelRunnerOutput` has the field.
+
+    """
+    req_ids = list(output.num_scheduled_tokens)
+    kwargs = {} if overflow is None else {"row_bound_exceeded_req_ids": overflow}
+    return ModelRunnerOutput(
+        req_ids=req_ids,
+        sampled_token_ids=[list(rows.get(r, [])) for r in req_ids],
+        failed_req_ids=failed,
+        **kwargs,
+    )
+
+
+def rows_step(
+    scheduler,
+    rows: dict[str, list[int]] | None = None,
+    *,
+    failed: set[str] | None = None,
+    overflow: set[str] | None = None,
+):
+    """Schedule one step and collect its rows (`rows_runner_output`).
+
+    Returns:
+        The `SchedulerOutput` and the outputs `update_from_output` published.
+
+    """
+    output = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        output,
+        rows_runner_output(output, rows or {}, failed=failed, overflow=overflow),
+    )
+    return output, outputs
+
+
+def reports(outputs, req_id: str) -> list[EngineCoreOutput]:
+    """The completion reports that one step's `outputs` carry for `req_id`, in
+    order: non-terminal outputs whose finish reason is `INPUT_COMPLETE`."""
+    return [
+        o
+        for eco in outputs.values()
+        for o in eco.outputs
+        if o.request_id == req_id
+        and o.finish_reason == INPUT_COMPLETE
+        and not o.terminal
+    ]
+
+
+def terminal_output(outputs, req_id: str) -> EngineCoreOutput:
+    """The one terminal output that one step's `outputs` carry for `req_id`."""
+    [output] = [
+        o
+        for eco in outputs.values()
+        for o in eco.outputs
+        if o.request_id == req_id and o.terminal
+    ]
+    return output
 
 
 # Preservation
@@ -530,7 +664,7 @@ def test_chunked_first_input_runs_on_one_page_initialized_once(monkeypatch, hybr
     assert list(request.output_token_ids) == [TOKEN]
 
 
-# Per-request barrier
+# Per-request barrier of turn streams
 
 
 # @spec PSTATE-ASYNC-001
@@ -551,7 +685,7 @@ def test_barrier_holds_state_request_while_its_step_is_in_flight(monkeypatch):
 
 # @spec PSTATE-ASYNC-001
 def test_waiting_loop_holds_state_request_with_a_step_in_flight(monkeypatch):
-    """The running-loop barrier keeps a parked or resumed state request from
+    """The running-loop barrier keeps a parked or resumed turn stream from
     having a step in flight; the waiting loop checks the same predicate in case
     another path ever lets one through, so the count is set directly."""
     scheduler = make_scheduler(monkeypatch, async_scheduling=True)
@@ -1344,6 +1478,29 @@ def test_admission_counts_running_parked_and_resumed_rows(monkeypatch, first, se
     scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
 
     assert scheduler.admit_stream(admission_request("c")) is None
+
+
+# @spec PSTATE-ADMIT-024
+@pytest.mark.parametrize(
+    "pause_state",
+    [PauseState.UNPAUSED, PauseState.PAUSED_NEW],
+    ids=["unpaused", "paused_new"],
+)
+def test_unfinished_count_subtracts_only_the_awaiting_streams_each_queue_holds(
+    monkeypatch, pause_state
+):
+    """Of a running, a parked and an admitted stream without input, only the
+    running one is unfinished. Under `PAUSED_NEW` the count reads
+    `kv_holding_waiting`, which holds the parked stream but not the admitted
+    one, so the admitted stream is not subtracted from it."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=3)
+    for kind in ("running", "parked", "admitted"):
+        _hold_row(scheduler, kind, kind)
+    assert scheduler.requests["parked"] in scheduler.kv_holding_waiting
+    assert scheduler.requests["admitted"] not in scheduler.kv_holding_waiting
+    scheduler.set_pause_state(pause_state)
+
+    assert scheduler.get_num_unfinished_requests() == len(scheduler.running) == 1
 
 
 # Per-request failure and terminal precedence

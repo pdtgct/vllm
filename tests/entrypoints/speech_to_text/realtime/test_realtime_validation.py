@@ -4,6 +4,7 @@
 import asyncio
 import json
 import warnings
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +15,14 @@ import websockets
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.assets.audio import AudioAsset
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.model_executor.models.interfaces import (
+    SupportsPersistentState,
+    SupportsRealtime,
+)
+from vllm.model_executor.models.voxtral_realtime import VoxtralRealtimeGeneration
 from vllm.multimodal.media.audio import load_audio
+from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import SamplingParams
 
 MISTRAL_FORMAT_ARGS = [
     "--tokenizer_mode",
@@ -26,6 +34,24 @@ MISTRAL_FORMAT_ARGS = [
 ] + ROCM_EXTRA_ARGS
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+
+
+class _RealtimeModel(SupportsRealtime):
+    """An ordinary realtime model that keeps the `SupportsRealtime` defaults."""
+
+
+class _NoFeedbackRealtimeModel(SupportsRealtime):
+    """A realtime model whose outputs do not feed its next input."""
+
+    realtime_max_tokens = 4
+    realtime_feeds_output_tokens = False
+
+
+class _InputDrivenRealtimeModel(SupportsPersistentState, SupportsRealtime):
+    """An input-driven realtime model that leaves output feedback on."""
+
+    persistent_state_stream_mode = "input_driven"
+    persistent_state_max_row_output_tokens = 3
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):
@@ -55,7 +81,7 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
     connection = object.__new__(RealtimeConnection)
     connection.connection_id = "test"
     connection.serving = SimpleNamespace(
-        model_cls=SimpleNamespace(realtime_max_tokens=1),
+        model_cls=_RealtimeModel,
         engine_client=EngineClient(),
     )
     connection.audio_queue = asyncio.Queue()
@@ -66,6 +92,132 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
 
     assert len(transcription_outputs) == 1
     assert transcription_outputs[0].is_watermarked is None
+
+
+class _RecordingWebSocket:
+    """A client socket that keeps each event the server sends."""
+
+    def __init__(self) -> None:
+        self.events: list[dict] = []
+
+    async def send_text(self, data: str) -> None:
+        self.events.append(json.loads(data))
+
+
+@dataclass
+class _Session:
+    sampling_params: SamplingParams
+    fed_token_ids: list[list[int]]
+    events: list[dict]
+
+
+def _output(token_ids: list[int]) -> RequestOutput:
+    return RequestOutput(
+        request_id="rt",
+        prompt=None,
+        prompt_token_ids=[0],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="a",
+                token_ids=token_ids,
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        ],
+        finished=False,
+    )
+
+
+def _run_session(model_cls: type, token_ids_per_output: list[list[int]]) -> _Session:
+    """Run one realtime generation whose engine returns one output per entry of
+    `token_ids_per_output`.
+
+    The serving object holds only `model_cls` and the engine client, so a
+    route that read a `ModelConfig` would end the session with an error.
+    """
+    generate_kwargs: list[dict] = []
+
+    class EngineClient:
+        def generate(self, **kwargs):
+            generate_kwargs.append(kwargs)
+
+            async def outputs():
+                for token_ids in token_ids_per_output:
+                    yield _output(token_ids)
+
+            return outputs()
+
+    async def streaming_input():
+        chunk: np.ndarray
+        for chunk in ():
+            yield chunk
+
+    websocket = _RecordingWebSocket()
+    connection = RealtimeConnection(
+        websocket,
+        SimpleNamespace(model_cls=model_cls, engine_client=EngineClient()),
+    )
+    connection._is_connected = True
+    input_stream: asyncio.Queue[list[int]] = asyncio.Queue()
+
+    asyncio.run(connection._run_generation(streaming_input(), input_stream))
+
+    fed = [input_stream.get_nowait() for _ in range(input_stream.qsize())]
+    return _Session(generate_kwargs[0]["sampling_params"], fed, websocket.events)
+
+
+# @spec PSTATE-DECL-032
+def test_supports_realtime_feeds_output_tokens_by_default():
+    assert SupportsRealtime.realtime_feeds_output_tokens is True
+
+
+# @spec PSTATE-DECL-032
+def test_realtime_route_feeds_no_token_ids_when_the_model_turns_feedback_off():
+    """The route reads `realtime_feeds_output_tokens` through `model_cls` and,
+    when it is false, puts no token ids on `input_stream`."""
+    session = _run_session(_NoFeedbackRealtimeModel, [[5, 6], [7]])
+
+    assert session.fed_token_ids == []
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+# @spec PSTATE-DECL-032 PSTATE-DECL-013
+def test_realtime_route_feeds_each_output_token_ids_by_default():
+    session = _run_session(_RealtimeModel, [[5, 6], [7]])
+
+    assert session.fed_token_ids == [[5, 6], [7]]
+
+
+# @spec PSTATE-DECL-032
+@pytest.mark.parametrize("model_cls", [_RealtimeModel, _NoFeedbackRealtimeModel])
+def test_realtime_route_passes_realtime_max_tokens_as_max_tokens(model_cls):
+    session = _run_session(model_cls, [[5]])
+
+    assert session.sampling_params.max_tokens == model_cls.realtime_max_tokens
+
+
+# @spec PSTATE-DECL-033
+def test_realtime_route_serves_an_input_driven_model_that_leaves_feedback_on():
+    """The route refuses no session for the attribute's value; it follows the
+    attribute, whatever stream mode the model declares."""
+    session = _run_session(_InputDrivenRealtimeModel, [[5]])
+
+    assert session.fed_token_ids == [[5]]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+# @spec PSTATE-ACC-014 PSTATE-DECL-013
+def test_voxtral_realtime_keeps_feeding_token_ids_with_one_token_turns():
+    """Voxtral's realtime model keeps the default: the route feeds each
+    output's token ids back and requests one token per turn."""
+    assert VoxtralRealtimeGeneration.realtime_feeds_output_tokens is True
+
+    session = _run_session(VoxtralRealtimeGeneration, [[5], [7]])
+
+    assert session.sampling_params.max_tokens == 1
+    assert session.fed_token_ids == [[5], [7]]
 
 
 def _get_websocket_url(server: RemoteOpenAIServer) -> str:
@@ -104,6 +256,7 @@ def mary_had_lamb_audio_chunks() -> list[str]:
     return chunks
 
 
+# @spec PSTATE-ACC-014 PSTATE-DECL-013
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_multi_chunk_streaming(model_name, mary_had_lamb_audio_chunks):

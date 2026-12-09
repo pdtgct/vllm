@@ -29,6 +29,7 @@ class FinishReason(IntEnum):
     ABORT = 2
     ERROR = 3
     REPETITION = 4
+    INPUT_COMPLETE = 5
 
 
 # Mirror of real SamplingParams; omit_defaults makes fixtures match real maps.
@@ -324,6 +325,18 @@ extended_outputs = EngineCoreOutputs(
 extended_outputs_bytes = msgspec.msgpack.encode(extended_outputs)
 # The ordinary frontend's schema ignores even non-default extension values.
 assert msgspec.msgpack.decode(extended_outputs_bytes, type=EngineCoreOutputs) == outputs
+
+# An input-driven model's completion report, which the engine also uses to
+# finish a plain request.
+input_complete_outputs = EngineCoreOutputs(
+    outputs=[
+        EngineCoreOutput(
+            request_id="req-row",
+            new_token_ids=[7, 8],
+            finish_reason=FinishReason.INPUT_COMPLETE,
+        )
+    ]
+)
 
 sampling_mask_wire = [
     [
@@ -720,3 +733,4 @@ print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
+print(msgspec.msgpack.encode(input_complete_outputs).hex())
