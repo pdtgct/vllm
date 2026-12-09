@@ -193,6 +193,8 @@ def test_realtime_route_feeds_each_output_token_ids_by_default():
 # @spec PSTATE-DECL-032
 @pytest.mark.parametrize("model_cls", [_RealtimeModel, _NoFeedbackRealtimeModel])
 def test_realtime_route_passes_realtime_max_tokens_as_max_tokens(model_cls):
+    """Guard: passes on the base because the route already passes
+    `realtime_max_tokens` as `max_tokens`; turning feedback off must keep it."""
     session = _run_session(model_cls, [[5]])
 
     assert session.sampling_params.max_tokens == model_cls.realtime_max_tokens
@@ -201,7 +203,10 @@ def test_realtime_route_passes_realtime_max_tokens_as_max_tokens(model_cls):
 # @spec PSTATE-DECL-033
 def test_realtime_route_serves_an_input_driven_model_that_leaves_feedback_on():
     """The route refuses no session for the attribute's value; it follows the
-    attribute, whatever stream mode the model declares."""
+    attribute, whatever stream mode the model declares.
+
+    Guard: passes on the base because the base route feeds output token ids
+    back for every model and reads no stream mode."""
     session = _run_session(_InputDrivenRealtimeModel, [[5]])
 
     assert session.fed_token_ids == [[5]]

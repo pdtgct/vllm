@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(output.weight_versions, None);
     }
 
-    // @spec PSTATE-REPORT-015, PSTATE-ACC-012
+    // @spec PSTATE-REPORT-015 PSTATE-ACC-012
     /// An input-driven model's row ends in an ordinary token. `InputComplete`
     /// is not a stop, so the decoder keeps that token, which a `Stop` finish
     /// would drop as the stop token.

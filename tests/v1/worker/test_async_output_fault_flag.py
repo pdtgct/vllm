@@ -104,10 +104,12 @@ ROW_IDS = ["a", "b", "c"]
 def _row_output(
     failed: torch.Tensor,
     model_runner_output: ModelRunnerOutput | None = None,
+    copy_stream: torch.cuda.Stream | None = None,
     **kwargs,
 ) -> AsyncOutput:
     """The output of a step of rows `ROW_IDS`, one token each, whose sampler
-    returns the per-row failure flags `failed`."""
+    returns the per-row failure flags `failed`, copied on `copy_stream` (a new
+    stream if None)."""
     num_sampled = torch.ones(len(ROW_IDS), dtype=torch.int32, device="cuda")
     sampled = torch.arange(len(ROW_IDS), dtype=torch.int64, device="cuda")[:, None]
     return AsyncOutput(
@@ -115,7 +117,7 @@ def _row_output(
         _sampler_output(sampled, num_sampled, failed=failed),
         num_sampled,
         main_stream=torch.cuda.current_stream(),
-        copy_stream=torch.cuda.Stream(),
+        copy_stream=copy_stream or torch.cuda.Stream(),
         check_ep_fault=False,
         pending_aux_output=None,
         **kwargs,
@@ -150,14 +152,13 @@ def test_failure_flag_written_after_the_token_copy_reaches_the_host(monkeypatch)
     wait."""
     waits = _runner_stream_waits(monkeypatch)
     failed = torch.zeros(len(ROW_IDS), dtype=torch.bool, device="cuda")
-    out = _row_output(failed)
-    # Ordered after a long chain on the runner stream, so a copy issued with
-    # the token copy would read the flag before this write.
-    x = torch.randn(4096, 4096, device="cuda")
-    y = x
-    for _ in range(16):
-        y = y @ x * 1e-3
-    failed[1] = y[0, 0].isfinite()
+    copy_stream = torch.cuda.Stream()
+    out = _row_output(failed, copy_stream=copy_stream)
+    # The host waits until every copy `__init__` issued has finished, so a
+    # status copy issued with the token copy has read the flag before this
+    # write. An event, not a stream wait: the runner stream takes no wait.
+    copy_stream.record_event().synchronize()
+    failed[1] = True
     out.copy_row_statuses()
 
     assert out.get_output().failed_req_ids == {"b"}

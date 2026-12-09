@@ -242,8 +242,8 @@ def _assert_names_the_field(message: str, field: str) -> None:
 # Admission
 
 
-# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-001, PSTATE-DECL-024
-# @spec PSTATE-DECL-025, PSTATE-DECL-034
+# @spec PSTATE-ADMIT-025 PSTATE-ADMIT-001 PSTATE-DECL-024
+# @spec PSTATE-DECL-025 PSTATE-DECL-034
 @pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
 def test_admit_stream_refuses_a_refused_field_or_adapter(monkeypatch, field, carried):
     """A refusal creates no request, publishes nothing and compiles no
@@ -258,8 +258,8 @@ def test_admit_stream_refuses_a_refused_field_or_adapter(monkeypatch, field, car
     grammar_init.assert_not_called()
 
 
-# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-018, PSTATE-DECL-024
-# @spec PSTATE-DECL-025, PSTATE-DECL-034
+# @spec PSTATE-ADMIT-025 PSTATE-ADMIT-018 PSTATE-DECL-024
+# @spec PSTATE-DECL-025 PSTATE-DECL-034
 @pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
 def test_opening_add_with_a_refused_field_or_adapter_gets_a_terminal_error(
     monkeypatch, field, carried
@@ -276,7 +276,7 @@ def test_opening_add_with_a_refused_field_or_adapter_gets_a_terminal_error(
     _assert_names_the_field(output.error.message, field)
 
 
-# @spec PSTATE-ADMIT-025, PSTATE-DECL-034
+# @spec PSTATE-ADMIT-025 PSTATE-DECL-034
 @pytest.mark.parametrize("source", PROCESSOR_SOURCES)
 def test_admit_stream_refuses_while_custom_logits_processors_are_loaded(
     monkeypatch, source
@@ -290,7 +290,7 @@ def test_admit_stream_refuses_while_custom_logits_processors_are_loaded(
     assert core.output_queue.published == []
 
 
-# @spec PSTATE-ADMIT-025, PSTATE-ADMIT-018, PSTATE-DECL-034
+# @spec PSTATE-ADMIT-025 PSTATE-ADMIT-018 PSTATE-DECL-034
 @pytest.mark.parametrize("source", PROCESSOR_SOURCES)
 def test_opening_add_is_refused_while_custom_logits_processors_are_loaded(
     monkeypatch, source
@@ -307,7 +307,7 @@ def test_opening_add_is_refused_while_custom_logits_processors_are_loaded(
     _assert_names_the_field(output.error.message, "logits_processors")
 
 
-# @spec PSTATE-ADMIT-001, PSTATE-ADMIT-022, PSTATE-ADMIT-025
+# @spec PSTATE-ADMIT-001 PSTATE-ADMIT-022 PSTATE-ADMIT-025
 @pytest.mark.parametrize(
     ("held", "carried", "reason"),
     [
@@ -330,7 +330,7 @@ def test_admit_stream_returns_the_first_refusal_in_order(
     assert core.admit_stream(_admission_carrying(**carried)) == reason
 
 
-# @spec PSTATE-ADMIT-022, PSTATE-ADMIT-018, PSTATE-ADMIT-025, PSTATE-ADMIT-021
+# @spec PSTATE-ADMIT-022 PSTATE-ADMIT-018 PSTATE-ADMIT-025 PSTATE-ADMIT-021
 @pytest.mark.parametrize("held", [True, False], ids=["held_id_first", "validation"])
 def test_opening_add_takes_the_first_refusal_in_order(monkeypatch, held):
     """An opener whose id core holds ends the held stream, whatever it
@@ -362,8 +362,8 @@ def test_opening_add_takes_the_first_refusal_in_order(monkeypatch, held):
 # Stream-ending inputs
 
 
-# @spec PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-DECL-034
-# @spec PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+# @spec PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-DECL-034
+# @spec PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
 @pytest.mark.parametrize(("field", "carried"), STREAM_REFUSALS, ids=STREAM_REFUSAL_IDS)
 def test_input_with_a_refused_field_or_adapter_ends_the_stream_after_earlier_inputs(
     monkeypatch, field, carried
@@ -382,7 +382,7 @@ def test_input_with_a_refused_field_or_adapter_ends_the_stream_after_earlier_inp
     _assert_names_the_field(end.error.message, field)
 
 
-# @spec PSTATE-TURN-019, PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+# @spec PSTATE-TURN-019 PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
 @pytest.mark.parametrize("make", INAPPLICABLE.values(), ids=INAPPLICABLE.keys())
 def test_inapplicable_continuation_ends_the_stream_after_earlier_inputs(
     monkeypatch, make
@@ -402,7 +402,7 @@ def _reject_on_cache_miss(core: EngineCoreProc, request: EngineCoreRequest):
     core._handle_mm_cache_miss(request, MultiModalCacheMissError(["h1"]))
 
 
-# @spec PSTATE-ADMIT-022, PSTATE-END-001, PSTATE-END-002, PSTATE-END-004
+# @spec PSTATE-ADMIT-022 PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
 @pytest.mark.parametrize(
     ("reject", "code"),
     [
@@ -438,7 +438,7 @@ LATE_INPUTS = {
 }
 
 
-# @spec PSTATE-END-001, PSTATE-TURN-019, PSTATE-END-007
+# @spec PSTATE-END-001 PSTATE-TURN-019 PSTATE-END-007
 @pytest.mark.parametrize("make", LATE_INPUTS.values(), ids=LATE_INPUTS.keys())
 def test_input_after_the_end_entry_is_dropped(monkeypatch, make):
     """Whatever an input after the close carries, the close still ends the
@@ -453,7 +453,7 @@ def test_input_after_the_end_entry_is_dropped(monkeypatch, make):
     _assert_reported_then_ended(core, free_pages, FinishReason.STOP)
 
 
-# @spec PSTATE-DECL-029, PSTATE-DECL-030, PSTATE-END-001
+# @spec PSTATE-DECL-029 PSTATE-DECL-030 PSTATE-END-001
 @pytest.mark.parametrize(
     ("temperature", "ends"), [(0.5, False), (0.7, True)], ids=["same", "changed"]
 )
@@ -478,7 +478,7 @@ def test_opening_add_fixes_the_streams_sampling_parameters(
         assert core.scheduler.has_request("s")
 
 
-# @spec PSTATE-DECL-034, PSTATE-END-001
+# @spec PSTATE-DECL-034 PSTATE-END-001
 @pytest.mark.parametrize("where", ["admission", "input"])
 @pytest.mark.parametrize("fields", CLIENT_OWNED, ids=["n", "stop", "output_kind"])
 def test_client_owned_fields_are_neither_refused_nor_compared(
@@ -511,7 +511,7 @@ END_ENTRIES = {
 }
 
 
-# @spec PSTATE-END-004, PSTATE-END-006, PSTATE-PAGE-004
+# @spec PSTATE-END-004 PSTATE-END-006 PSTATE-PAGE-004
 @pytest.mark.parametrize(
     ("make", "finish_reason", "code"), END_ENTRIES.values(), ids=END_ENTRIES.keys()
 )
@@ -529,7 +529,7 @@ def test_end_entry_reaching_an_idle_stream_finishes_it_at_its_add(
     _assert_ended_after_free(core, free_pages, finish_reason, code)
 
 
-# @spec PSTATE-END-006, PSTATE-END-004, PSTATE-PAGE-004
+# @spec PSTATE-END-006 PSTATE-END-004 PSTATE-PAGE-004
 @pytest.mark.parametrize(
     ("make", "finish_reason", "code"),
     [END_ENTRIES["close"], END_ENTRIES["refused"]],
@@ -549,7 +549,7 @@ def test_end_entry_reaching_an_admitted_stream_finishes_it_at_its_add(
     _assert_ended_after_free(core, free_pages, finish_reason, code)
 
 
-# @spec PSTATE-END-001, PSTATE-ADMIT-022, PSTATE-TURN-006
+# @spec PSTATE-END-001 PSTATE-ADMIT-022 PSTATE-TURN-006
 def test_continuation_for_an_unheld_stream_is_dropped_before_any_end_check(
     monkeypatch,
 ):
@@ -562,7 +562,7 @@ def test_continuation_for_an_unheld_stream_is_dropped_before_any_end_check(
     assert core.output_queue.published == []
 
 
-# @spec PSTATE-ADMIT-022, PSTATE-END-001, PSTATE-END-010
+# @spec PSTATE-ADMIT-022 PSTATE-END-001 PSTATE-END-010
 def test_shutdown_rejects_an_input_before_any_end_check(monkeypatch):
     """Guard: the stream ends at once as an abort, with its accepted input
     unrun, instead of taking the input as its end entry."""
@@ -621,7 +621,7 @@ END_CAUSES: dict[str, tuple[Callable[[EngineCoreProc], None], FinishReason]] = {
 }
 
 
-# @spec PSTATE-END-010, PSTATE-PAGE-004, PSTATE-PAGE-008
+# @spec PSTATE-END-010 PSTATE-PAGE-004 PSTATE-PAGE-008
 @pytest.mark.parametrize(
     ("end", "finish_reason"), END_CAUSES.values(), ids=END_CAUSES.keys()
 )
@@ -662,7 +662,7 @@ PLAIN_REFUSALS = [
 needs and the field its message names."""
 
 
-# @spec PSTATE-ADMIT-023, PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-INPUT-028
+# @spec PSTATE-ADMIT-023 PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-INPUT-028
 @pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
 def test_engine_core_process_rejects_a_plain_request_at_its_add(
     monkeypatch, carried, scheduler_kwargs, field
@@ -697,7 +697,7 @@ def _in_process_client(monkeypatch: pytest.MonkeyPatch, **scheduler_kwargs):
     return client
 
 
-# @spec PSTATE-ADMIT-023, PSTATE-DECL-024, PSTATE-DECL-025, PSTATE-INPUT-028
+# @spec PSTATE-ADMIT-023 PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-INPUT-028
 @pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
 def test_in_process_client_raises_a_plain_request_refusal(
     monkeypatch, carried, scheduler_kwargs, field
@@ -712,7 +712,7 @@ def test_in_process_client_raises_a_plain_request_refusal(
         _assert_names_the_field(str(raised.value), field)
 
 
-# @spec PSTATE-DECL-026, PSTATE-ADMIT-031
+# @spec PSTATE-DECL-026 PSTATE-ADMIT-031
 @pytest.mark.parametrize(
     ("carried", "source"),
     [

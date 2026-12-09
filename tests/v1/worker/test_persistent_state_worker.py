@@ -4,10 +4,6 @@
 
 import contextlib
 import dataclasses
-import gc
-import sys
-import types
-from collections import deque
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -18,18 +14,26 @@ import torch
 
 import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 import vllm.v1.worker.gpu.model_runner as model_runner_module
-from tests.multimodal.test_cache import _StubModelConfig
 from tests.v1.attention.test_mamba_metadata_builder import _make_vllm_config
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
+from tests.v1.core.persistent_state_history import (
+    MAX_INPUT,
+    MAX_OUTPUT,
+    MAX_PENDING,
+    NUM_TURNS,
+    WINDOW,
+    _check_bounded,
+    _chunk,
+    _input_len,
+    _measured,
+    _output_len,
+    retained_bytes,
+)
 from tests.v1.core.test_persistent_state_scheduler import (
     INPUT_DRIVEN_FACTS,
     ROW_BOUND,
     STATE_FACTS,
     declare_state_facts,
-    make_scheduler,
-    open_input_driven,
-    rows_runner_output,
-    update,
 )
 from tests.v1.core.utils import (
     EOS_TOKEN_ID,
@@ -41,10 +45,8 @@ from tests.v1.engine.test_engine_core import _executor_calls, _pausable_engine_c
 from tests.v1.worker.test_gpu_model_runner_v2 import _make_capture_runner
 from vllm.config import ModelConfig, VllmConfig
 from vllm.model_executor.models.interfaces import SupportsPersistentState
-from vllm.multimodal.cache import LruKeyReplicatedReceiverCache
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
-    MultiModalKwargsItem,
     PlaceholderRange,
 )
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -58,7 +60,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
@@ -71,13 +73,12 @@ from vllm.v1.request import Request
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.extensible_kv_cache import ExtensibleKVCache
 from vllm.v1.worker.gpu import warmup
-from vllm.v1.worker.gpu.input_batch import post_update, prepare_pos_seq_lens
+from vllm.v1.worker.gpu.input_batch import prepare_pos_seq_lens
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import StatePageInitializer, get_state_group_layouts
-from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
@@ -474,12 +475,37 @@ def _sampling_runner(
     Returns:
         The runner and a record of its step: `events`, the model state's hook
         calls, the status copy and any host synchronize, in order; `outputs`,
-        each `AsyncOutput` built, with the counts it would copy; and
-        `postprocessed`, the counts `postprocess_sampled` reads.
+        each `AsyncOutput` built, with the counts it would copy;
+        `postprocessed`, the counts `postprocess_sampled` reads; and `waits`,
+        each `wait_stream`, `wait_event` or `Event.wait` the runner stream is
+        made to take.
 
     """
-    record = SimpleNamespace(events=[], outputs=[], postprocessed=None)
+    record = SimpleNamespace(events=[], outputs=[], postprocessed=None, waits=[])
     events = record.events
+
+    def on_runner_stream(stream) -> bool:
+        # The stub runner has no main stream of its own: it runs on the
+        # current stream.
+        return stream is None or stream == torch.cuda.current_stream()
+
+    for name in ("wait_stream", "wait_event"):
+        stream_wait = getattr(torch.cuda.Stream, name)
+
+        def record_stream_wait(stream, other, _wait=stream_wait, _name=name):
+            if on_runner_stream(stream):
+                record.waits.append(_name)
+            return _wait(stream, other)
+
+        monkeypatch.setattr(torch.cuda.Stream, name, record_stream_wait)
+    event_wait = torch.cuda.Event.wait
+
+    def record_event_wait(event, stream=None):
+        if on_runner_stream(stream):
+            record.waits.append("Event.wait")
+        return event_wait(event, stream)
+
+    monkeypatch.setattr(torch.cuda.Event, "wait", record_event_wait)
 
     class FakeAsyncOutput:
         def __init__(self, *, model_runner_output, num_sampled_tokens, **kwargs):
@@ -610,10 +636,11 @@ def test_runner_attaches_failed_ids_after_the_state_postprocesses(
 
 # @spec PSTATE-ASYNC-012
 @requires_cuda
-def test_input_driven_post_update_stores_no_sampled_token():
-    """Rows that return 0, 1 and 3 tokens, with the rejected counts one logit
-    per row gives them, advance only their computed tokens, each by its input's
-    length."""
+def test_input_driven_post_step_update_stores_no_sampled_token():
+    """The runner's post-step update of an input-driven model's rows, which
+    return 0, 1 and 3 tokens with the rejected counts one logit per row gives
+    them, stores no sampled token and advances each row's computed tokens by
+    its input's length alone; `postprocess_state` still receives the counts."""
     device = torch.device("cuda")
     idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int64, device=device)
     query_start_loc = torch.tensor([0, 1, 3, 7], dtype=torch.int32, device=device)
@@ -626,32 +653,42 @@ def test_input_driven_post_update_stores_no_sampled_token():
     total_len = torch.tensor([2, 3, 5], dtype=torch.int32, device=device)
     kept = (last_sampled_tokens, output_bin_counts, all_token_ids, total_len)
     before = [tensor.clone() for tensor in kept]
+    postprocessed: list[tuple] = []
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.model_config = _model_config(**INPUT_DRIVEN_FACTS)
+    runner.persistent_state = True
+    runner.is_last_pp_rank = True
+    runner.sampler = SimpleNamespace(
+        penalties_state=SimpleNamespace(output_bin_counts=output_bin_counts)
+    )
+    runner.req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=num_computed_tokens),
+        last_sampled_tokens=last_sampled_tokens,
+        all_token_ids=SimpleNamespace(gpu=all_token_ids),
+        total_len=SimpleNamespace(gpu=total_len),
+        draft_tokens=None,
+    )
+    runner.model_state = SimpleNamespace(
+        postprocess_state=lambda *args: postprocessed.append(args)
+    )
 
-    post_update(
-        idx_mapping,
-        num_computed_tokens,
-        last_sampled_tokens,
-        output_bin_counts,
-        sampled_tokens,
-        num_sampled,
-        1 - num_sampled,
-        query_start_loc,
-        all_token_ids,
-        total_len,
-        input_driven=True,
+    runner.postprocess_sampled(
+        idx_mapping, sampled_tokens, num_sampled, 1 - num_sampled, query_start_loc
     )
     torch.accelerator.synchronize()
 
     assert num_computed_tokens.tolist() == [1 + 2, 1 + 4, 1 + 1]
     for tensor, original in zip(kept, before):
         assert torch.equal(tensor, original)
+    [(_, counts, *_)] = postprocessed
+    assert torch.equal(counts, num_sampled)
 
 
 # @spec PSTATE-FAIL-009
 @requires_cuda
 def test_runner_copies_row_statuses_after_the_state_postprocesses(monkeypatch):
     """The status copy waits for every write `postprocess_state` makes to the
-    flags, and the host never waits for the runner stream."""
+    flags; neither the host nor the runner stream is made to wait."""
     num_sampled = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
     runner, record = _sampling_runner(
         monkeypatch, facts=INPUT_DRIVEN_FACTS, num_sampled=num_sampled
@@ -663,13 +700,15 @@ def test_runner_copies_row_statuses_after_the_state_postprocesses(monkeypatch):
     events = record.events
     assert events.index("copy_row_statuses") > events.index("postprocess_state")
     assert "synchronize" not in events
+    assert record.waits == []
 
 
 # @spec PSTATE-FAIL-011
 @requires_cuda
 def test_runner_zeroes_an_invalid_count_before_the_output_copy(monkeypatch):
     """Counts below 0 and above the row bound are invalid: the output copy and
-    `postprocess_sampled` read 0 for them, and the copy gets their flags."""
+    `postprocess_sampled` read 0 for them, and the copy gets their flags;
+    neither the host nor the runner stream is made to wait."""
     num_sampled = torch.tensor(
         [-1, ROW_BOUND + 1, ROW_BOUND - 1], dtype=torch.int32, device="cuda"
     )
@@ -687,6 +726,7 @@ def test_runner_zeroes_an_invalid_count_before_the_output_copy(monkeypatch):
     assert record.postprocessed.tolist() == [0, 0, ROW_BOUND - 1]
     assert output.kwargs["row_bound_exceeded"].tolist() == [True, True, False]
     assert "synchronize" not in record.events
+    assert record.waits == []
 
 
 LAYOUT = [6, 7, 7]
@@ -722,24 +762,6 @@ def _delivery(features: list[MultiModalFeatureSpec]) -> SchedulerOutput:
         num_scheduled_tokens={"s": len(LAYOUT) - 1},
         total_num_scheduled_tokens=len(LAYOUT) - 1,
     )
-
-
-# @spec PSTATE-INPUT-021
-@pytest.mark.cpu_test
-def test_worker_resolves_receiver_cache_references_of_a_delivery():
-    """A delivered feature the sender knows is cached arrives without data, and
-    the worker's receiver cache supplies it, as for a new request."""
-    cache = LruKeyReplicatedReceiverCache(_StubModelConfig(mm_processor_cache_gb=1))
-    item = MultiModalKwargsItem.dummy(nbytes=64)
-    cache.get_and_update_item(item, "audio")
-    worker = WorkerWrapperBase()
-    worker.mm_receiver_cache = cache
-    scheduler_output = _delivery([_audio_feature("audio")])
-
-    worker._apply_mm_cache(scheduler_output)
-
-    [feature] = scheduler_output.scheduled_cached_reqs.new_mm_features["s"]
-    assert feature.data is item
 
 
 class _StopBeforeBatch(Exception):
@@ -1217,117 +1239,6 @@ def test_checkpoint_restore_recaptures_after_the_kv_cache_wakes(monkeypatch):
 # Bounded history
 
 
-SHARED_OBJECT_MODULES = ("vllm.config", "vllm.tokenizers", "transformers", "tokenizers")
-"""Objects every request shares, which a walk stops at: they are not a
-request's retained history, and they reach the rest of the engine."""
-
-
-def retained_bytes(*roots, exclude=()) -> int:
-    """Host bytes reachable from `roots`, not through `exclude`: `sys.getsizeof`
-    of every object, plus the whole backing storage of each tensor and NumPy
-    array once, deduplicated by address, so a small view that keeps a large
-    buffer alive counts the buffer. The walk stops at classes, modules,
-    functions and the shared config and tokenizer objects."""
-    seen: set[int] = {id(obj) for obj in exclude}
-    storages: dict[int, int] = {}
-    total = 0
-    stack = list(roots)
-    skipped = (
-        type,
-        types.ModuleType,
-        types.FunctionType,
-        types.BuiltinFunctionType,
-        types.MethodType,
-    )
-    while stack:
-        obj = stack.pop()
-        if (
-            id(obj) in seen
-            or isinstance(obj, skipped)
-            or type(obj).__module__.startswith(SHARED_OBJECT_MODULES)
-        ):
-            continue
-        seen.add(id(obj))
-        total += sys.getsizeof(obj)
-        if isinstance(obj, torch.Tensor):
-            storage = obj.untyped_storage()
-            storages[storage.data_ptr()] = storage.nbytes()
-        elif isinstance(obj, np.ndarray):
-            base = obj
-            while isinstance(base.base, np.ndarray):
-                base = base.base
-            address = base.__array_interface__["data"][0]
-            storages[address] = max(storages.get(address, 0), base.nbytes)
-        stack.extend(gc.get_referents(obj))
-    return total + sum(storages.values())
-
-
-NUM_TURNS = 10_000
-"""Turns each stream runs, as the design asks; a leak of one token a turn
-grows a structure by tens of kilobytes over them."""
-MEASURE_EVERY = 1
-"""Turns between two walks of the retained structures: every turn, so a
-structure that holds more for a few turns is seen."""
-WARMUP_SAMPLES = 32
-"""Walks skipped before the reference window, while queues and the detokenizer
-tail first fill."""
-WINDOW = 24
-"""Walks in the reference window: one full cycle of the input and output
-lengths, straight after the queues fill, so a structure that grows for a while
-and then levels off exceeds it."""
-SLACK = 1024
-"""Bytes a structure may exceed its reference-window size by: the allocated
-capacity of a container holding the same content varies by up to one deque
-block (64 slots). A leak of one token a turn passes it within a few hundred
-turns."""
-EARLY_ALLOWANCE = 8 * SLACK
-"""Bytes a structure may exceed its first walk by before its reference window
-ends: the first turns fill the detokenizer tail and vary the input and output
-lengths, each a few hundred bytes at most."""
-MAX_INPUT = 24
-MAX_OUTPUT = 8
-MAX_PENDING = 8
-"""The default `max_pending_stream_inputs`: the inputs pending, and the turns
-undelivered, that the credits allow."""
-
-
-def _input_len(turn: int) -> int:
-    return 1 + turn * 7 % MAX_INPUT
-
-
-def _output_len(turn: int) -> int:
-    return 1 + turn * 3 % MAX_OUTPUT
-
-
-def _check_bounded(sizes: dict[str, list[int]]) -> None:
-    """No walk after the reference window exceeds that window's largest size
-    by more than `SLACK`: a structure's size depends on its bounded content,
-    never on the number of turns."""
-    for name, structure_sizes in sizes.items():
-        reference = max(structure_sizes[WARMUP_SAMPLES : WARMUP_SAMPLES + WINDOW])
-        # Nor may any walk up to the window's end outgrow the first walk, taken
-        # with the queues already full, by more than the content allowance, so
-        # a structure that grows early and then shrinks or levels off fails.
-        early = max(structure_sizes[: WARMUP_SAMPLES + WINDOW])
-        assert early <= structure_sizes[0] + EARLY_ALLOWANCE, (
-            f"{name} retained {early} bytes before its reference window ended, "
-            f"over {structure_sizes[0]} bytes at its first walk plus "
-            f"{EARLY_ALLOWANCE}"
-        )
-        later = structure_sizes[WARMUP_SAMPLES + WINDOW :]
-        assert later, f"{name} has no walk after its reference window"
-        worst = max(later)
-        assert worst <= reference + SLACK, (
-            f"{name} retained {worst} bytes, over {reference} bytes in its "
-            f"reference window plus {SLACK}, by walk {later.index(worst)} of "
-            f"{len(later)}"
-        )
-
-
-def _measured(turn: int) -> bool:
-    return turn % MEASURE_EVERY == MEASURE_EVERY - 1
-
-
 # @spec PSTATE-HIST-008 PSTATE-HIST-009
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("backing", ["tensor", "array"])
@@ -1373,22 +1284,6 @@ def test_bound_check_detects_early_growth_that_is_later_released():
 
     with pytest.raises(AssertionError, match="before its reference window"):
         _check_bounded({"planted": sizes})
-
-
-def _chunk(prompt: list[int]) -> EngineCoreRequest:
-    return EngineCoreRequest(
-        request_id="stream",
-        prompt_token_ids=prompt,
-        mm_features=None,
-        sampling_params=SamplingParams(output_kind=RequestOutputKind.DELTA),
-        pooling_params=None,
-        arrival_time=0,
-        lora_request=None,
-        cache_salt=None,
-        data_parallel_rank=None,
-        resumable=True,
-        external_req_id="stream-ext",
-    )
 
 
 # @spec PSTATE-HIST-009
@@ -1508,121 +1403,6 @@ def test_scheduler_request_history_stays_bounded_over_many_turns(monkeypatch):
             retained_bytes(request, exclude=(request.streaming_queue,))
         )
         sizes["re-sent history"].append(resent)
-        sizes["input queue"].append(retained_bytes(request.streaming_queue))
-
-    _check_bounded(sizes)
-
-
-def _row_len(turn: int) -> int:
-    return turn % (ROW_BOUND + 1)
-
-
-# @spec PSTATE-HIST-009
-@pytest.mark.cpu_test
-def test_output_processor_history_stays_bounded_over_many_inputs():
-    """The input-driven variant of the turn test above: each input ends with
-    its row's completion report, of 1 to `ROW_BOUND` tokens."""
-    mode = {"persistent_state_stream_mode": "input_driven"}
-    tokenizer = get_tokenizer("facebook/opt-125m")
-    processor = OutputProcessor(
-        tokenizer, log_stats=False, persistent_state=True, **mode
-    )
-    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "stream", **mode)
-    processor.add_request(_chunk([1] * _input_len(0)), None, queue=queue)
-    for turn in range(1, MAX_PENDING + 1):
-        processor.add_request(_chunk([2] * _input_len(turn)), None)
-    sizes: dict[str, list[int]] = {
-        "request state": [],
-        "input queue": [],
-        "output backlog": [],
-    }
-    for turn in range(NUM_TURNS):
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id="stream",
-                    new_token_ids=[3] * (1 + turn % ROW_BOUND),
-                    finish_reason=FinishReason.INPUT_COMPLETE,
-                )
-            ]
-        )
-        processor.add_request(_chunk([2] * _input_len(turn + MAX_PENDING + 1)), None)
-        state = processor.request_states["stream"]
-        assert len(state.input_chunk_queue) == MAX_PENDING
-        assert len(state.prompt_token_ids or ()) <= MAX_INPUT
-        if _measured(turn):
-            sizes["request state"].append(
-                retained_bytes(state, exclude=(state.queue, state.input_chunk_queue))
-            )
-            sizes["input queue"].append(retained_bytes(state.input_chunk_queue))
-            sizes["output backlog"].append(retained_bytes(queue))
-        if turn % MAX_PENDING == MAX_PENDING - 1:
-            delivered = 0
-            while queue.get_nowait() is not None:
-                delivered += 1
-            assert delivered == MAX_PENDING
-
-    _check_bounded(sizes)
-
-
-# @spec PSTATE-HIST-008 PSTATE-HIST-012 PSTATE-HIST-013
-@pytest.mark.cpu_test
-def test_input_driven_scheduler_request_history_stays_bounded_over_many_inputs(
-    monkeypatch,
-):
-    """Under async scheduling, with as many steps in flight as the batch queue
-    holds, a stream of a model that ignores positions keeps one frontier token
-    and one input in its request, in each step's delivery and in each held
-    scheduler output, however many inputs its rows have applied. The client
-    keeps the credit bound of inputs queued, and each step takes one."""
-    scheduler = make_scheduler(
-        monkeypatch,
-        max_num_seqs=1,
-        max_model_len=512,
-        facts={**INPUT_DRIVEN_FACTS, "persistent_state_reads_positions": False},
-        async_scheduling=True,
-    )
-    depth = scheduler.vllm_config.max_concurrent_batches
-    sent = MAX_PENDING + 1
-    request = open_input_driven(
-        scheduler, "stream", *(_input_len(turn) for turn in range(sent))
-    )
-    batch_queue: deque = deque()
-    sizes: dict[str, list[int]] = {
-        "request": [],
-        "delivery": [],
-        "batch queue": [],
-        "input queue": [],
-    }
-    for turn in range(NUM_TURNS):
-        measured = _measured(turn)
-        output = scheduler.schedule()
-        assert output.num_scheduled_tokens.get("stream") == _input_len(turn)
-        batch_queue.append(output)
-        if measured:
-            sizes["delivery"].append(
-                retained_bytes(output.scheduled_new_reqs, output.scheduled_cached_reqs)
-            )
-        if len(batch_queue) == depth:
-            if measured:
-                sizes["batch queue"].append(retained_bytes(*batch_queue))
-            done = batch_queue.popleft()
-            scheduler.update_from_output(
-                done, rows_runner_output(done, {"stream": [7] * _row_len(turn)})
-            )
-        if len(request.streaming_queue) < MAX_PENDING:
-            scheduler.add_request(update("stream", _input_len(sent)))
-            sent += 1
-        # Every input, in tokens: the frontier and one input, never a row's
-        # output.
-        assert len(request.all_token_ids) <= 1 + MAX_INPUT
-        assert len(request.prompt_token_ids) <= 1 + MAX_INPUT
-        assert len(request.streaming_queue) == MAX_PENDING
-        if not measured:
-            continue
-        sizes["request"].append(
-            retained_bytes(request, exclude=(request.streaming_queue,))
-        )
         sizes["input queue"].append(retained_bytes(request.streaming_queue))
 
     _check_bounded(sizes)

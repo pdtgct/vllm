@@ -24,6 +24,16 @@ from tokenizers import (
 )
 from transformers import TokenizersBackend
 
+from tests.v1.core.persistent_state_history import (
+    MAX_INPUT,
+    NUM_TURNS,
+    _check_bounded,
+    _chunk,
+    _input_len,
+    _measured,
+    retained_bytes,
+)
+from tests.v1.core.test_persistent_state_scheduler import ROW_BOUND
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import STREAM_FINISHED, RequestError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -795,6 +805,57 @@ def test_slow_detokenizers_window_after_a_one_token_recovery_turn(
     assert text == _reference(tokenizer, turns, opener)[0]
 
 
+# @spec PSTATE-HIST-009
+@pytest.mark.cpu_test
+def test_output_processor_history_stays_bounded_over_many_inputs():
+    """The input-driven variant of the turn test in
+    `tests/v1/worker/test_persistent_state_worker.py`: with a real tokenizer,
+    each input ends with its row's completion report, of 1 to `ROW_BOUND`
+    tokens; the input queue is held at the credit bound and the client reads
+    only when that many reports have piled up."""
+    mode = _mode("input_driven")
+    tokenizer = get_tokenizer("facebook/opt-125m")
+    processor = OutputProcessor(
+        tokenizer, log_stats=False, persistent_state=True, **mode
+    )
+    queue = StreamingInputOutputCollector(RequestOutputKind.DELTA, "stream", **mode)
+    processor.add_request(_chunk([1] * _input_len(0)), None, queue=queue)
+    for turn in range(1, MAX_PENDING + 1):
+        processor.add_request(_chunk([2] * _input_len(turn)), None)
+    sizes: dict[str, list[int]] = {
+        "request state": [],
+        "input queue": [],
+        "output backlog": [],
+    }
+    for turn in range(NUM_TURNS):
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id="stream",
+                    new_token_ids=[3] * (1 + turn % ROW_BOUND),
+                    finish_reason=FinishReason.INPUT_COMPLETE,
+                )
+            ]
+        )
+        processor.add_request(_chunk([2] * _input_len(turn + MAX_PENDING + 1)), None)
+        state = processor.request_states["stream"]
+        assert len(state.input_chunk_queue) == MAX_PENDING
+        assert len(state.prompt_token_ids or ()) <= MAX_INPUT
+        if _measured(turn):
+            sizes["request state"].append(
+                retained_bytes(state, exclude=(state.queue, state.input_chunk_queue))
+            )
+            sizes["input queue"].append(retained_bytes(state.input_chunk_queue))
+            sizes["output backlog"].append(retained_bytes(queue))
+        if turn % MAX_PENDING == MAX_PENDING - 1:
+            delivered = 0
+            while queue.get_nowait() is not None:
+                delivered += 1
+            assert delivered == MAX_PENDING
+
+    _check_bounded(sizes)
+
+
 # @spec PSTATE-HIST-010
 @pytest.mark.parametrize("special_ids", ["eos", "bos_eos_unk"])
 def test_long_runs_of_skipped_specials_across_many_turns_decode_as_one_request_does(
@@ -1119,7 +1180,11 @@ def test_terminal_output_reaches_the_consumer_behind_undelivered_reports():
 
 # @spec PSTATE-END-011
 def test_error_drops_a_turn_streams_undelivered_turns():
-    """The ordered end is the input-driven stream's alone."""
+    """The ordered end is the input-driven stream's alone.
+
+    Guard: passes on the base because a turn stream's error already drops the
+    turns it has not delivered; it keeps PSTATE-END-011 scoped to
+    input-driven streams."""
     processor, queue = _undelivered("turn")
 
     _turn_end(

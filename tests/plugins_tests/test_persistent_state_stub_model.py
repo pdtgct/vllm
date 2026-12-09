@@ -2001,9 +2001,15 @@ def test_one_token_delivery_gives_the_output_and_page_of_a_one_token_prefill(pat
     tokens and page contents of a one-token prefill. The oracle is a plain
     request, run in one prefill row, whose prompt sums to the state the
     stream held before the input, minus the initial value, followed by the
-    same token."""
+    same token.
+
+    Synchronous scheduling: under async scheduling the queued input's row can
+    run before the first report is collected, so the page read as the
+    oracle's state would already include it."""
     first = [10, 20, 30]
-    with _in_process_llm(INPUT_DRIVEN_ARCH, enforce_eager=True) as llm:
+    with _in_process_llm(
+        INPUT_DRIVEN_ARCH, enforce_eager=True, async_scheduling=False
+    ) as llm:
         runner = _runner(llm)
         vocab_size = llm.llm_engine.model_config.get_vocab_size()
         driver = _CoreDriver(_engine_core(llm))
@@ -2201,7 +2207,11 @@ def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
     """The failing row marks the stream's page; the rows of the two inputs
     behind it, launched before core collects the failure, read the mark and
     neither commit nor emit. The stream ends with an error after the report
-    of its first input, and its page holds that input's sum and the mark."""
+    of its first input, and its page holds that input's sum and the mark.
+
+    Core drops a failed stream's later rows, so the published tokens cannot
+    show that the model emitted none: the test reads each row's count in the
+    model runner's output, before the scheduler sees it."""
     with _in_process_llm(
         INPUT_DRIVEN_ARCH, async_scheduling=True, async_scheduling_depth=3
     ) as llm:
@@ -2209,6 +2219,16 @@ def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
         vocab_size = llm.llm_engine.model_config.get_vocab_size()
         driver = _CoreDriver(_engine_core(llm))
         stub.PAGES.clear()
+        row_counts: list[int] = []
+        update_from_output = driver.scheduler.update_from_output
+
+        def recording_update(scheduler_output, model_runner_output):
+            if "s" in model_runner_output.req_ids:
+                index = model_runner_output.req_ids.index("s")
+                row_counts.append(len(model_runner_output.sampled_token_ids[index]))
+            return update_from_output(scheduler_output, model_runner_output)
+
+        driver.scheduler.update_from_output = recording_update
         driver.open("s", FAIL_INPUTS)
         driver.run_until(lambda: "s" in driver.terminals)
         driver.run_until_idle()
@@ -2220,6 +2240,9 @@ def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
     # Every input got one row: core collected the failure only after it had
     # launched the rows of both later inputs.
     assert sum("s" in batch for batch in driver.batches) == len(FAIL_INPUTS)
+    # The rows of the two inputs behind the failing row emitted nothing.
+    assert len(row_counts) == len(FAIL_INPUTS)
+    assert row_counts[2:] == [0, 0]
     assert driver.reports["s"] == [row]
     assert driver.published("s") == row
     assert driver.terminals["s"].finish_reason == FinishReason.ERROR

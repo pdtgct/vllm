@@ -9,6 +9,8 @@ and never feeds an emitted token back as input. Reports, stops, failures, ends
 and the idle state are in `test_persistent_state_input_driven_lifecycle.py`.
 """
 
+from collections import deque
+
 import pytest
 
 import vllm.v1.core.sched.scheduler as scheduler_module
@@ -22,6 +24,15 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine import FinishReason
 from vllm.v1.request import Request, RequestStatus
 
+from .persistent_state_history import (
+    MAX_INPUT,
+    MAX_PENDING,
+    NUM_TURNS,
+    _check_bounded,
+    _input_len,
+    _measured,
+    retained_bytes,
+)
 from .test_persistent_state_scheduler import (
     EOS,
     INPUT_COMPLETE,
@@ -462,6 +473,72 @@ def test_emitted_tokens_are_never_retained(monkeypatch):
     assert request.num_tokens == len(request.prompt_token_ids) == 2
 
 
+def _row_len(turn: int) -> int:
+    return turn % (ROW_BOUND + 1)
+
+
+# @spec PSTATE-HIST-008 PSTATE-HIST-012 PSTATE-HIST-013
+def test_input_driven_scheduler_request_history_stays_bounded_over_many_inputs(
+    monkeypatch,
+):
+    """Under async scheduling, with as many steps in flight as the batch queue
+    holds, a stream of a model that ignores positions keeps one frontier token
+    and one input in its request, in each step's delivery and in each held
+    scheduler output, however many inputs its rows have applied. The client
+    keeps the credit bound of inputs queued, and each step takes one."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        max_num_seqs=1,
+        max_model_len=512,
+        facts={**INPUT_DRIVEN_FACTS, "persistent_state_reads_positions": False},
+        async_scheduling=True,
+    )
+    depth = scheduler.vllm_config.max_concurrent_batches
+    sent = MAX_PENDING + 1
+    request = open_input_driven(
+        scheduler, "stream", *(_input_len(turn) for turn in range(sent))
+    )
+    batch_queue: deque = deque()
+    sizes: dict[str, list[int]] = {
+        "request": [],
+        "delivery": [],
+        "batch queue": [],
+        "input queue": [],
+    }
+    for turn in range(NUM_TURNS):
+        measured = _measured(turn)
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens.get("stream") == _input_len(turn)
+        batch_queue.append(output)
+        if measured:
+            sizes["delivery"].append(
+                retained_bytes(output.scheduled_new_reqs, output.scheduled_cached_reqs)
+            )
+        if len(batch_queue) == depth:
+            if measured:
+                sizes["batch queue"].append(retained_bytes(*batch_queue))
+            done = batch_queue.popleft()
+            scheduler.update_from_output(
+                done, rows_runner_output(done, {"stream": [7] * _row_len(turn)})
+            )
+        if len(request.streaming_queue) < MAX_PENDING:
+            scheduler.add_request(update("stream", _input_len(sent)))
+            sent += 1
+        # Every input, in tokens: the frontier and one input, never a row's
+        # output.
+        assert len(request.all_token_ids) <= 1 + MAX_INPUT
+        assert len(request.prompt_token_ids) <= 1 + MAX_INPUT
+        assert len(request.streaming_queue) == MAX_PENDING
+        if not measured:
+            continue
+        sizes["request"].append(
+            retained_bytes(request, exclude=(request.streaming_queue,))
+        )
+        sizes["input queue"].append(retained_bytes(request.streaming_queue))
+
+    _check_bounded(sizes)
+
+
 # Budgets and deferral
 
 
@@ -506,6 +583,37 @@ def test_held_input_that_does_not_fit_is_deferred_whole(monkeypatch):
     assert request.num_in_flight_tokens == 0
     assert not published(outputs, "b")
     assert schedules(scheduler, 1) == [{"b": 7}]
+
+
+# @spec PSTATE-INPUT-008 PSTATE-INPUT-009
+def test_held_input_beyond_the_remaining_input_budget_is_deferred_whole(
+    monkeypatch,
+):
+    """The token budget (128) exceeds the input budget (64); nothing bounds it
+    without speculative decoding. Two held 40-token inputs fit the token budget
+    together but not the input budget, so the second is deferred whole and
+    runs whole in the next step."""
+    scheduler = input_driven(
+        monkeypatch,
+        max_num_batched_tokens=MAX_MODEL_LEN,
+        max_num_scheduled_tokens=2 * MAX_MODEL_LEN,
+    )
+    idle_streams(scheduler, "a", "b")
+    send(scheduler, "a", [2] * 40)
+    send(scheduler, "b", [3] * 40)
+    request = scheduler.requests["b"]
+    layout = list(request.prompt_token_ids)
+
+    output, outputs = rows_step(scheduler)
+
+    assert output.num_scheduled_tokens == {"a": 40}
+    assert request.status == RequestStatus.RUNNING
+    assert request in scheduler.running
+    assert list(request.prompt_token_ids) == layout
+    assert request.num_computed_tokens == 1
+    assert request.num_in_flight_tokens == 0
+    assert not published(outputs, "b")
+    assert schedules(scheduler, 1) == [{"b": 40}]
 
 
 # @spec PSTATE-INPUT-009 PSTATE-INPUT-008
@@ -1032,7 +1140,10 @@ admission snapshot in it alone ends the stream ("fixed", "refused") or not
 # @spec PSTATE-DECL-028
 def test_every_sampling_field_is_classified():
     """A field added to `SamplingParams` is fixed until a spec classifies it;
-    this table must classify it too."""
+    this table must classify it too.
+
+    Guard: passes on the base because the table lists every field the base's
+    `SamplingParams` has; it fails when a field is added unclassified."""
     assert set(FIELD_CLASSES) == set(SamplingParams.__struct_fields__)
 
 

@@ -4142,7 +4142,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     "#]]
     .assert_debug_eq(&decoded_outputs);
 
-    // @spec PSTATE-REPORT-019, PSTATE-REPORT-013
+    // @spec PSTATE-REPORT-019 PSTATE-REPORT-013
     let input_complete_outputs: EngineCoreOutputs =
         rmp_serde::from_slice(&hex::decode(input_complete_outputs_hex).unwrap()).unwrap();
     assert_eq!(

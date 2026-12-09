@@ -739,12 +739,6 @@ def _report_output(request_id: str, token_ids: list[int]) -> EngineCoreOutput:
     )
 
 
-def _report(llm: AsyncLLM, request_id: str, token_ids: list[int]) -> None:
-    llm.engine_core.feed.put_nowait(
-        EngineCoreOutputs(outputs=[_report_output(request_id, token_ids)])
-    )
-
-
 async def _ended(collector, errors: tuple[type[BaseException], ...] = ()) -> bool:
     """Whether the collector's next output ends its stream: a finished output,
     or one of the `errors` it was failed with."""
@@ -1656,18 +1650,33 @@ async def test_input_driven_input_matches_the_stream_as_processing_leaves_it(
 ):
     """Both sides are compared as input processing leaves them, with the
     generation config's EOS id merged into `stop_token_ids`, which compares
-    as a set; `max_tokens` is ignored."""
+    as a set; `max_tokens` is ignored. The same inputs with a changed
+    temperature end the stream, so the comparison ran: the base compares
+    nothing and accepts both."""
+    params = _params(stop_token_ids=STREAM_STOPS)
+    fields = {"stop_token_ids": STREAM_STOPS, **changes}
     llm = _state_llm(
         monkeypatch, input_processor=eos_merging_input_processor, **INPUT_DRIVEN
     )
     later = StreamingInput(
         prompt=TokensPrompt(prompt_token_ids=[2]),
-        sampling_params=_params(**{"stop_token_ids": STREAM_STOPS, **changes}),
+        sampling_params=_params(**fields),
+    )
+    differing = _state_llm(
+        monkeypatch, input_processor=eos_merging_input_processor, **INPUT_DRIVEN
+    )
+    changed = StreamingInput(
+        prompt=TokensPrompt(prompt_token_ids=[2]),
+        sampling_params=_params(**fields, temperature=0.5),
     )
 
-    await _run_inputs(llm, _chunks(later, later), _params(stop_token_ids=STREAM_STOPS))
+    await _run_inputs(llm, _chunks(later, later), params)
+    await _run_inputs(differing, _chunks([1], changed), params)
 
     assert [r.resumable for r in _sent(llm)] == [True, True, False]
+    assert _stream_id(llm) not in _aborted(llm)
+    assert _sent_prompts(differing) == [[1]]
+    assert _stream_id(differing) in _aborted(differing)
 
 
 # @spec PSTATE-END-012 PSTATE-ADMIT-015 PSTATE-ADMIT-016 PSTATE-DECL-031
@@ -1679,7 +1688,13 @@ async def test_frontend_end_of_an_input_driven_stream_does_not_wait_for_reports(
     monkeypatch, end
 ):
     """`AsyncLLM` drops and aborts the stream while its consumer has taken
-    none of its reports; those reports may be lost."""
+    none of its outputs; those outputs may be lost.
+
+    Guard for `input_error`, `input_cancelled` and `engine_dead`: passes on
+    the base, which ends a turn stream the same way; the held outputs are
+    ordinary non-final outputs, so the test needs no symbol the mode adds.
+    `validation_error` fails on the base, which accepts the changed
+    temperature (PSTATE-DECL-031)."""
     llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
     proceed = asyncio.Event()
 
@@ -1699,9 +1714,9 @@ async def test_frontend_end_of_an_input_driven_stream_does_not_wait_for_reports(
     input_task = collector._input_stream_task
     await _until(lambda: len(_sent(llm)) == 2, "two inputs")
     stream_id = _stream_id(llm)
-    _report(llm, stream_id, [5])
-    _report(llm, stream_id, [6])
-    await _until(collector.ready.is_set, "the first report")
+    _emit(llm, stream_id, [5])
+    _emit(llm, stream_id, [6])
+    await _until(collector.ready.is_set, "the first output")
     await _let_ready_tasks_run()
 
     if end == "input_cancelled":
@@ -1723,13 +1738,15 @@ async def test_frontend_end_of_an_input_driven_stream_does_not_wait_for_reports(
 async def test_consumer_that_stops_aborts_an_input_driven_stream_with_reports_held(
     monkeypatch,
 ):
+    """Guard: passes on the base, which aborts a turn stream whose consumer
+    stops; the held outputs are ordinary non-final outputs."""
     llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
     outputs = llm.generate(_chunks([1], [2], [3]), _params(), "ext")
     first = asyncio.ensure_future(outputs.__anext__())
     await _until(lambda: len(_sent(llm)) >= 3, "three inputs")
     stream_id = _stream_id(llm)
     for token in (5, 6, 7):
-        _report(llm, stream_id, [token])
+        _emit(llm, stream_id, [token])
     assert not (await asyncio.wait_for(first, WATCHDOG)).finished
     await _let_ready_tasks_run()
 

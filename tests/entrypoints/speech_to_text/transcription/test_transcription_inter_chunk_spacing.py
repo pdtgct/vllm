@@ -712,6 +712,38 @@ async def test_input_driven_stream_sends_finish_reason_only_with_finishing_outpu
 
 
 # @spec PSTATE-INPUT-029
+@_SERVING_CLASSES
+@pytest.mark.parametrize("response_format", ["text", "json"])
+@pytest.mark.asyncio
+async def test_input_driven_stream_skips_an_empty_completion_report(
+    serving_cls, response_format, monkeypatch
+):
+    """A completion report with empty text does not finish the request, so the
+    route sends no chunk for it; the only `finish_reason` is that of the
+    output that finishes the request."""
+    engine = _InputDrivenEngine(["hello", "", " world"], terminal_reason="length")
+    serving = _input_driven_serving(serving_cls, engine)
+    monkeypatch.setattr(
+        serving,
+        "_preprocess_speech_to_text",
+        AsyncMock(
+            return_value=(
+                [tokens_input([11]), tokens_input([12]), tokens_input([13])],
+                15.0,
+                [0.0, 5.0, 10.0],
+            )
+        ),
+    )
+
+    sse = await _sse_body(
+        await _create(serving, stream=True, response_format=response_format)
+    )
+
+    assert _sse_finish_reasons(sse) == [None, None, "length"]
+    assert _sse_delta_contents(sse) == ["hello", " world", ""]
+
+
+# @spec PSTATE-INPUT-029
 @pytest.mark.asyncio
 async def test_input_driven_diarized_stream_parses_the_raw_text_once(monkeypatch):
     """With `stream`, `diarized_json` feeds each output's raw text to one

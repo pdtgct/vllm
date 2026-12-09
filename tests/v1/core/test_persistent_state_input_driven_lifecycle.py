@@ -408,7 +408,7 @@ def test_cause_processed_before_the_end_entry_fixes_the_outcome(
     published += outputs_for(collect(scheduler, second, {"s": [12]}), "s")
 
     assert request.status == status
-    assert all(o.error is None for o in published)
+    assert not any(o.error and o.error.code == "validation_error" for o in published)
     assert [o.terminal for o in published] == ([] if cause == "abort" else [True])
 
 

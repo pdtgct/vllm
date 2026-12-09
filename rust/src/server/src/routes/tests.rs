@@ -5940,7 +5940,7 @@ async fn skip_special_tokens_defaults_to_generation_config() {
     .assert_debug_eq(&contents);
 }
 
-// @spec PSTATE-REPORT-016, PSTATE-ACC-012
+// @spec PSTATE-REPORT-016 PSTATE-ACC-012
 /// A plain request of an input-driven model finishes with `InputComplete`.
 /// Each route reports it as a stop and keeps the last token, an ordinary one,
 /// in the text. `/v1/responses` is covered in `responses.rs`.

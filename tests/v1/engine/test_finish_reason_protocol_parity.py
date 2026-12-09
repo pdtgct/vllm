@@ -84,7 +84,7 @@ def test_rust_mirror_and_fixture_copy_python_finish_reason():
     assert _fixture_members(RUST_FIXTURE.read_text()) == python
 
 
-# @spec PSTATE-ACC-011, PSTATE-REPORT-013, PSTATE-REPORT-019
+# @spec PSTATE-ACC-011 PSTATE-REPORT-013 PSTATE-REPORT-019
 def test_rust_mirror_and_fixture_hold_input_complete():
     """A Rust client decodes a completion report only once its copies hold the
     member."""

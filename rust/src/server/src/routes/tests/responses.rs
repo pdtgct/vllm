@@ -645,7 +645,7 @@ async fn responses_non_streaming_length_finish_is_incomplete() {
     assert_eq!(message["status"], "incomplete");
 }
 
-// @spec PSTATE-REPORT-016, PSTATE-ACC-012
+// @spec PSTATE-REPORT-016 PSTATE-ACC-012
 /// A plain request of an input-driven model finishes with `InputComplete`,
 /// which completes the response as a stop does, and keeps the last token, an
 /// ordinary one, in the text.
