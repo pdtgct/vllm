@@ -15,7 +15,7 @@ from fastapi import Request
 from transformers import PreTrainedTokenizerBase
 
 import vllm.envs as envs
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     RequestResponseMetadata,
@@ -30,13 +30,14 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.models import SupportsTranscription
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import RequestOutput
 from vllm.renderers.inputs import DictPrompt, EncoderDecoderDictPrompt
 from vllm.renderers.inputs.preprocess import parse_enc_dec_prompt, parse_model_prompt
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import BeamSearchParams, RequestOutputKind, SamplingParams
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
@@ -88,6 +89,13 @@ def asr_inter_chunk_separator(
     separator; others use a single ASCII space.
     """
     return "" if language and language.lower() in no_space_languages else " "
+
+
+async def _streaming_inputs(
+    engine_inputs: list[EngineInput],
+) -> AsyncGenerator[StreamingInput, None]:
+    for engine_input in engine_inputs:
+        yield StreamingInput(prompt=engine_input)
 
 
 class SpeechToTextBaseServing(GenerateBaseServing):
@@ -159,6 +167,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         model_cls = get_model_cls(self.model_config)
         return cast(type[SupportsTranscription], model_cls)
+
+    @property
+    def _is_input_driven(self) -> bool:
+        """Whether the model serves each file as one stream of its chunks."""
+        mode = getattr(self.model_config, "persistent_state_stream_mode", "turn")
+        return mode == "input_driven"
 
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
@@ -429,6 +443,39 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 avg_logprob += log_probs[idx - 1][token].logprob
         return segments
 
+    async def _generate_file_stream(
+        self,
+        engine_inputs: list[EngineInput],
+        sampling_params: SamplingParams,
+        request_id: str,
+        *,
+        raw_request: Request | None,
+        lora_request: LoRARequest | None,
+        data_parallel_rank: int | None,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Send a file's chunk prompts, in order, as the inputs of one stream
+        whose input generator ends after the last of them."""
+        for engine_input in engine_inputs:
+            self._log_inputs(
+                request_id,
+                engine_input,
+                params=sampling_params,
+                lora_request=lora_request,
+            )
+        trace_headers = (
+            None
+            if raw_request is None
+            else await self._get_trace_headers(raw_request.headers)
+        )
+        return self.engine_client.generate(
+            _streaming_inputs(engine_inputs),
+            sampling_params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
+        )
+
     async def _create_speech_to_text(
         self,
         audio_data: bytes,
@@ -442,6 +489,15 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         if request.stream and request.use_beam_search:
             return self.create_error_response(
                 "Streaming is not currently supported with beam search"
+            )
+
+        # @spec PSTATE-INPUT-029
+        input_driven = self._is_input_driven
+        if input_driven and request.use_beam_search:
+            # Beam search sends each chunk as plain requests, not as a stream.
+            return self.create_error_response(
+                "use_beam_search is not supported for this model",
+                param="use_beam_search",
             )
 
         error_check_ret = await self._check_model(request)
@@ -537,50 +593,72 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 max_tokens,
                 self.default_sampling_params,
             )
+            if input_driven:
+                # A stream takes `DELTA` output only.
+                sampling_params.output_kind = RequestOutputKind.DELTA
 
         if request.response_format == "verbose_json":
             sampling_params.logprobs = 1
 
-        engine_request_ids = [
-            request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
-            for idx in range(len(engine_inputs))
-        ]
+        if input_driven:
+            # The file's outputs form one transcript from the file's start.
+            engine_request_ids = [request_id]
+            chunk_start_offsets = [0.0]
+        else:
+            engine_request_ids = [
+                request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
+                for idx in range(len(engine_inputs))
+            ]
         list_result_generator = []
         try:
-            for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
-                self._log_inputs(
-                    request_id_item,
-                    engine_input,
-                    params=sampling_params,
-                    lora_request=lora_request,
-                )
-
-                trace_headers = (
-                    None
-                    if raw_request is None
-                    else await self._get_trace_headers(raw_request.headers)
-                )
-
-                if isinstance(sampling_params, BeamSearchParams):
-                    generator = self.beam_search(
-                        prompt=engine_input,
-                        params=sampling_params,
-                        request_id=request_id_item,
+            if input_driven:
+                list_result_generator.append(
+                    await self._generate_file_stream(
+                        engine_inputs,
+                        cast(SamplingParams, sampling_params),
+                        request_id,
+                        raw_request=raw_request,
                         lora_request=lora_request,
-                        trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
                     )
-                else:
-                    generator = self.engine_client.generate(
-                        engine_input,
-                        sampling_params,
+                )
+            else:
+                for request_id_item, engine_input in zip(
+                    engine_request_ids, engine_inputs
+                ):
+                    self._log_inputs(
                         request_id_item,
+                        engine_input,
+                        params=sampling_params,
                         lora_request=lora_request,
-                        trace_headers=trace_headers,
-                        data_parallel_rank=data_parallel_rank,
                     )
 
-                list_result_generator.append(generator)
+                    trace_headers = (
+                        None
+                        if raw_request is None
+                        else await self._get_trace_headers(raw_request.headers)
+                    )
+
+                    if isinstance(sampling_params, BeamSearchParams):
+                        generator = self.beam_search(
+                            prompt=engine_input,
+                            params=sampling_params,
+                            request_id=request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+                    else:
+                        generator = self.engine_client.generate(
+                            engine_input,
+                            sampling_params,
+                            request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+
+                    list_result_generator.append(generator)
         except asyncio.CancelledError:
             logger.info(
                 "Request %s cancelled; aborting %d transcription engine request(s).",
@@ -639,7 +717,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
-                elif request.response_format == "diarized_json":
+                elif request.response_format == "diarized_json" or input_driven:
                     chunk_text_parts[idx].append(op.outputs[0].text)
                 else:
                     raw_text = op.outputs[0].text
@@ -652,7 +730,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 for segment in segment_parts
             ]
             text_parts = [text for text_part in chunk_text_parts for text in text_part]
-            text = separator.join(text_parts)
+            if input_driven:
+                # The stream's outputs are one decode of the file, so their
+                # texts join without a separator and are processed once.
+                text = "".join(text_parts)
+                if request.response_format in ("text", "json"):
+                    text = self.model_cls.post_process_output(text, self.model_config)
+            else:
+                text = separator.join(text_parts)
             if self.task_type == "transcribe":
                 final_response: ResponseType
                 # add usage in TranscriptionResponse.
@@ -778,9 +863,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     assert len(res.outputs) == 1
                     output = res.outputs[0]
 
-                    output_text = post_processor.process_delta(
-                        output.text, output.finish_reason is not None
-                    )
+                    # @spec PSTATE-INPUT-029
+                    # An input-driven stream's completion report carries a
+                    # finish_reason but does not finish the request.
+                    finished = res.finished and output.finish_reason is not None
+                    output_text = post_processor.process_delta(output.text, finished)
 
                     # dont add separator to the first chunk
                     if (
@@ -791,14 +878,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         output_text = separator + output_text
                         beginning_of_chunk = False
 
-                    if output.finish_reason is None and not output_text:
+                    if not finished and not output_text:
                         completion_tokens += len(output.token_ids)
                         continue
 
                     delta_message = DeltaMessage(content=output_text)
                     completion_tokens += len(output.token_ids)
 
-                    if output.finish_reason is None:
+                    if not finished:
                         # Still generating, send delta update.
                         choice_data = response_stream_choice_class(delta=delta_message)
                     else:
