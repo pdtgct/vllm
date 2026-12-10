@@ -12,12 +12,15 @@ of an input-driven model, which send a whole file as one stream.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import numpy as np
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from vllm.config import ModelConfig
 from vllm.config.speech_to_text import SpeechToTextConfig
@@ -25,9 +28,13 @@ from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.speech_to_text.base.serving import (
     SpeechToTextBaseServing,
     asr_inter_chunk_separator,
+)
+from vllm.entrypoints.speech_to_text.transcription.api_router import (
+    router as transcription_router,
 )
 from vllm.entrypoints.speech_to_text.transcription.protocol import (
     TranscriptionRequest,
@@ -36,6 +43,9 @@ from vllm.entrypoints.speech_to_text.transcription.protocol import (
 )
 from vllm.entrypoints.speech_to_text.transcription.serving import (
     OpenAIServingTranscription,
+)
+from vllm.entrypoints.speech_to_text.translation.api_router import (
+    router as translation_router,
 )
 from vllm.entrypoints.speech_to_text.translation.protocol import TranslationRequest
 from vllm.entrypoints.speech_to_text.translation.serving import (
@@ -50,8 +60,9 @@ from vllm.model_executor.models.interfaces import (
     SupportsTranscription,
 )
 from vllm.model_executor.models.qwen3_asr import Qwen3ASRForConditionalGeneration
-from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.outputs import CompletionOutput, RequestError, RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.v1.engine.exceptions import StreamAdmissionError
 
 # --- Unit: helper + protocol -------------------------------------------------
 
@@ -489,12 +500,29 @@ class _InputDrivenEngine:
     Args:
         texts: The text of each input's report, or of each plain request.
         terminal_reason: The finish reason of the stream's terminal output.
+        terminal_text: The text of the stream's terminal output.
+        failure: Raised in place of the terminal output, after the reports, as
+            `AsyncLLM.generate` raises the exception of a failed row or a
+            refused input.
+        refusal: Raised before the stream reads its first input, as an
+            admission refusal is.
 
     """
 
-    def __init__(self, texts: list[str], terminal_reason: str = "stop") -> None:
+    def __init__(
+        self,
+        texts: list[str],
+        terminal_reason: str = "stop",
+        *,
+        terminal_text: str = "",
+        failure: Exception | None = None,
+        refusal: Exception | None = None,
+    ) -> None:
         self.texts = texts
         self.terminal_reason = terminal_reason
+        self.terminal_text = terminal_text
+        self.failure = failure
+        self.refusal = refusal
         self.calls: list[tuple[object, SamplingParams, str]] = []
         self.inputs: list[StreamingInput] = []
         self.ended = False
@@ -513,11 +541,15 @@ class _InputDrivenEngine:
         self, inputs: AsyncGenerator[StreamingInput, None], params: SamplingParams
     ) -> AsyncGenerator[RequestOutput, None]:
         _refuse_logprobs(params)
+        if self.refusal is not None:
+            raise self.refusal
         async for item in inputs:
             self.inputs.append(item)
             yield _request_output(self.texts[len(self.inputs) - 1], finished=False)
         self.ended = True
-        yield _request_output("", self.terminal_reason)
+        if self.failure is not None:
+            raise self.failure
+        yield _request_output(self.terminal_text, self.terminal_reason)
 
     async def _plain(
         self, index: int, params: SamplingParams
@@ -822,3 +854,147 @@ async def test_input_driven_verbose_json_is_refused_through_its_logprobs(
     assert "logprobs is not supported for this model" in message
     assert len(engine.calls) == 1
     assert engine.calls[0][1].logprobs == 1
+
+
+# --- Through the API server: an input-driven file stream that ends in error ---
+
+_HTTP_ROUTES: dict[type[SpeechToTextBaseServing], tuple[str, str]] = {
+    OpenAIServingTranscription: (
+        "/v1/audio/transcriptions",
+        "openai_serving_transcription",
+    ),
+    OpenAIServingTranslation: ("/v1/audio/translations", "openai_serving_translation"),
+}
+
+# How the file's stream ends: the `_InputDrivenEngine` arguments that end it,
+# the HTTP status of that end, the `param` of the error and the texts of the
+# chunks a streaming response sends before the error.
+_STREAM_ERRORS: dict[str, tuple[Callable[[], dict], int, str | None, list[str]]] = {
+    "model_failure": (
+        lambda: {
+            "failure": RequestError(
+                code="model_failure",
+                message="model could not advance the request's state",
+            ).to_exception()
+        },
+        500,
+        None,
+        ["hello", " world"],
+    ),
+    "row_bound_exceeded": (
+        lambda: {
+            "failure": RequestError(
+                code="row_bound_exceeded", message="row output bound exceeded"
+            ).to_exception()
+        },
+        500,
+        None,
+        ["hello", " world"],
+    ),
+    "error_finish_reason": (
+        lambda: {"terminal_reason": "error", "terminal_text": "tail"},
+        500,
+        None,
+        ["hello", " world"],
+    ),
+    "refused_input": (
+        lambda: {
+            "failure": VLLMValidationError(
+                "temperature is not supported for this model",
+                parameter="temperature",
+            )
+        },
+        400,
+        "temperature",
+        ["hello", " world"],
+    ),
+    "retryable": (
+        lambda: {
+            "failure": RequestError(
+                code="multimodal_cache_miss",
+                message="Multi-modal processor cache miss.",
+                retryable=True,
+            ).to_exception()
+        },
+        503,
+        None,
+        ["hello", " world"],
+    ),
+    "admission_refused": (
+        lambda: {"refusal": StreamAdmissionError("active_limit")},
+        503,
+        None,
+        [],
+    ),
+}
+
+
+def _post(serving: SpeechToTextBaseServing, **fields: str) -> httpx.Response:
+    """Post a file with form `fields` to the route that `serving` serves, in
+    an app with the API server's exception handlers."""
+    path, state_name = _HTTP_ROUTES[type(serving)]
+    app = FastAPI()
+    app.state.args = SimpleNamespace(log_error_stack=False)
+    setattr(app.state, state_name, serving)
+    init_exception_handler(app)
+    app.include_router(transcription_router)
+    app.include_router(translation_router)
+    with TestClient(app) as client:
+        return client.post(
+            path,
+            files={"file": ("audio.wav", b"\x00\x00", "audio/wav")},
+            data={"model": "stub-model", "language": "en", **fields},
+        )
+
+
+# @spec PSTATE-INPUT-030
+@_SERVING_CLASSES
+@pytest.mark.parametrize("case", list(_STREAM_ERRORS))
+def test_input_driven_file_error_answers_with_its_status_and_no_transcript(
+    serving_cls, case, monkeypatch
+):
+    """Without `stream`, an exception that ends the file's stream, or an
+    `"error"` finish, answers before any header with the exception's HTTP
+    status and `param`, and with no transcript."""
+    make_engine_kwargs, status, param, _ = _STREAM_ERRORS[case]
+    engine = _InputDrivenEngine(["hello", " world"], **make_engine_kwargs())
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = _post(serving, stream="false", response_format="json")
+
+    assert response.status_code == status
+    body = response.json()
+    assert "text" not in body
+    assert body["error"]["code"] == status
+    assert body["error"]["param"] == param
+
+
+# @spec PSTATE-INPUT-030
+@_SERVING_CLASSES
+@pytest.mark.parametrize("case", list(_STREAM_ERRORS))
+def test_input_driven_stream_error_sends_one_error_frame_then_done(
+    serving_cls, case, monkeypatch
+):
+    """With `stream`, the response has started when the stream ends in error,
+    so the route sends, after the chunks already sent, one error frame with
+    the exception's code and `param`, then `[DONE]`, and no chunk with a
+    `finish_reason`."""
+    make_engine_kwargs, code, param, sent_texts = _STREAM_ERRORS[case]
+    engine = _InputDrivenEngine(["hello", " world"], **make_engine_kwargs())
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = _post(serving, stream="true", response_format="json")
+
+    assert response.status_code == 200
+    data_lines = [line for line in response.text.splitlines() if line]
+    assert data_lines[-1] == "data: [DONE]"
+    events = _sse_events(response.text)
+    assert [("error" in event) for event in events] == [False] * len(sent_texts) + [
+        True
+    ]
+    assert events[-1]["error"]["code"] == code
+    assert events[-1]["error"]["param"] == param
+    assert _sse_delta_contents(response.text) == sent_texts
+    assert _sse_finish_reasons(response.text) == [None] * len(sent_texts)

@@ -200,8 +200,10 @@ class RealtimeConnection:
         This method:
         1. Creates sampling parameters from session config
         2. Passes the streaming input generator to engine.generate()
-        3. Streams transcription.delta events as text is generated
-        4. Sends final transcription.done event with usage stats
+        3. Streams transcription.delta events as text is generated, skipping
+           an unfinished output that carries no token ids
+        4. Sends final transcription.done event with usage stats, or one
+           error event if the engine raises
         5. Feeds generated token IDs back to input_stream for next iteration,
            unless the model sets `realtime_feeds_output_tokens` to false
         6. Cleans up the audio queue
@@ -216,7 +218,9 @@ class RealtimeConnection:
         try:
             # @spec PSTATE-DECL-032 PSTATE-DECL-033
             model_cls = self.serving.model_cls
-            feeds_output_tokens = model_cls.realtime_feeds_output_tokens
+            feeds_output_tokens = getattr(
+                model_cls, "realtime_feeds_output_tokens", True
+            )
 
             # Create sampling params
             from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -249,7 +253,9 @@ class RealtimeConnection:
                     # append output to input
                     if feeds_output_tokens:
                         input_stream.put_nowait(list(output.outputs[0].token_ids))
-                    await self.send(TranscriptionDelta(delta=delta))
+                    # @spec PSTATE-DECL-035
+                    if len(output.outputs[0].token_ids) > 0 or output.finished:
+                        await self.send(TranscriptionDelta(delta=delta))
 
                     completion_tokens_len += len(output.outputs[0].token_ids)
 
@@ -271,6 +277,7 @@ class RealtimeConnection:
                 self.audio_queue.get_nowait()
 
         except Exception as e:
+            # @spec PSTATE-DECL-036
             logger.exception("Error in generation: %s", e)
             # The socket may already be closed; nothing more we can do.
             with contextlib.suppress(Exception):

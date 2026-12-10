@@ -14,14 +14,16 @@ import websockets
 
 from tests.utils import ROCM_EXTRA_ARGS, RemoteOpenAIServer
 from vllm.assets.audio import AudioAsset
+from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.interfaces import (
     SupportsPersistentState,
     SupportsRealtime,
 )
 from vllm.model_executor.models.voxtral_realtime import VoxtralRealtimeGeneration
 from vllm.multimodal.media.audio import load_audio
-from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.outputs import CompletionOutput, RequestError, RequestOutput
 from vllm.sampling_params import SamplingParams
 
 MISTRAL_FORMAT_ARGS = [
@@ -52,6 +54,20 @@ class _InputDrivenRealtimeModel(SupportsPersistentState, SupportsRealtime):
 
     persistent_state_stream_mode = "input_driven"
     persistent_state_max_row_output_tokens = 3
+
+
+class _InputDrivenNoFeedbackRealtimeModel(_InputDrivenRealtimeModel):
+    """An input-driven realtime model that turns output feedback off."""
+
+    realtime_feeds_output_tokens = False
+
+
+class _RealtimeModelWithoutFeedAttribute:
+    """A realtime model class that does not subclass `SupportsRealtime` and so
+    has no `realtime_feeds_output_tokens`."""
+
+    supports_realtime = True
+    realtime_max_tokens = 1
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):
@@ -111,7 +127,9 @@ class _Session:
     events: list[dict]
 
 
-def _output(token_ids: list[int]) -> RequestOutput:
+def _output(
+    token_ids: list[int], *, text: str = "a", finished: bool = False
+) -> RequestOutput:
     return RequestOutput(
         request_id="rt",
         prompt=None,
@@ -120,19 +138,24 @@ def _output(token_ids: list[int]) -> RequestOutput:
         outputs=[
             CompletionOutput(
                 index=0,
-                text="a",
+                text=text,
                 token_ids=token_ids,
                 cumulative_logprob=None,
                 logprobs=None,
             )
         ],
-        finished=False,
+        finished=finished,
     )
 
 
-def _run_session(model_cls: type, token_ids_per_output: list[list[int]]) -> _Session:
+def _run_session(
+    model_cls: type,
+    outputs_to_return: list[list[int] | RequestOutput],
+    failure: Exception | None = None,
+) -> _Session:
     """Run one realtime generation whose engine returns one output per entry of
-    `token_ids_per_output`.
+    `outputs_to_return`, given as the output or its token ids, and then raises
+    `failure`, if set.
 
     The serving object holds only `model_cls` and the engine client, so a
     route that read a `ModelConfig` would end the session with an error.
@@ -144,8 +167,10 @@ def _run_session(model_cls: type, token_ids_per_output: list[list[int]]) -> _Ses
             generate_kwargs.append(kwargs)
 
             async def outputs():
-                for token_ids in token_ids_per_output:
-                    yield _output(token_ids)
+                for entry in outputs_to_return:
+                    yield entry if isinstance(entry, RequestOutput) else _output(entry)
+                if failure is not None:
+                    raise failure
 
             return outputs()
 
@@ -223,6 +248,89 @@ def test_voxtral_realtime_keeps_feeding_token_ids_with_one_token_turns():
 
     assert session.sampling_params.max_tokens == 1
     assert session.fed_token_ids == [[5], [7]]
+
+
+# @spec PSTATE-DECL-032
+def test_realtime_route_feeds_token_ids_for_a_model_class_without_the_attribute():
+    """The route reads `realtime_feeds_output_tokens` with a true default, so a
+    model class without the attribute keeps the feed."""
+    session = _run_session(_RealtimeModelWithoutFeedAttribute, [[5], [7]])
+
+    assert session.fed_token_ids == [[5], [7]]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+def _deltas(session: _Session) -> list[str]:
+    return [
+        event["delta"]
+        for event in session.events
+        if event["type"] == "transcription.delta"
+    ]
+
+
+# @spec PSTATE-DECL-035 PSTATE-DECL-013
+@pytest.mark.parametrize(
+    "model_cls", [_RealtimeModel, _InputDrivenNoFeedbackRealtimeModel]
+)
+def test_realtime_route_sends_no_delta_for_an_unfinished_output_without_tokens(
+    model_cls,
+):
+    """For every realtime model, an output with no token ids that does not
+    finish the request, such as an input-driven row's empty completion report,
+    sends no `transcription.delta`; outputs with token ids still do."""
+    session = _run_session(model_cls, [[5], _output([], text=""), [7]])
+
+    assert _deltas(session) == ["a", "a"]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+# @spec PSTATE-DECL-035
+def test_realtime_route_sends_the_delta_of_a_finishing_output_without_tokens():
+    """An output that finishes the request sends its delta even with no token
+    ids, as without the rule.
+
+    Guard: passes on the base, which sends a delta for every output."""
+    session = _run_session(
+        _InputDrivenNoFeedbackRealtimeModel,
+        [[5], _output([], text="", finished=True)],
+    )
+
+    assert _deltas(session) == ["a", ""]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+# @spec PSTATE-DECL-036
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestError(
+            code="model_failure",
+            message="model could not advance the request's state",
+        ).to_exception(),
+        RequestError(
+            code="row_bound_exceeded", message="row output bound exceeded"
+        ).to_exception(),
+        VLLMValidationError(
+            "temperature is not supported for this model", parameter="temperature"
+        ),
+    ],
+    ids=["model_failure", "row_bound_exceeded", "refused_input"],
+)
+def test_realtime_route_ends_a_failed_input_driven_stream_with_one_error(failure):
+    """When `generate` raises for an input-driven stream, the route sends one
+    `error` event with code `processing_error` and the exception's sanitized
+    text, after the deltas already sent, and no `transcription.done`.
+
+    Guard: passes on the base, whose generation task reports any exception
+    this way."""
+    session = _run_session(_InputDrivenNoFeedbackRealtimeModel, [[5]], failure)
+
+    assert [event["type"] for event in session.events] == [
+        "transcription.delta",
+        "error",
+    ]
+    assert session.events[-1]["code"] == "processing_error"
+    assert session.events[-1]["error"] == sanitize_message(str(failure))
 
 
 def _get_websocket_url(server: RemoteOpenAIServer) -> str:

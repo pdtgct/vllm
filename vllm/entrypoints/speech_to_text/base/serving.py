@@ -7,6 +7,7 @@ import time
 import zlib
 from collections.abc import AsyncGenerator, Callable, Set
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
 from functools import cached_property
 from typing import Final, Literal, TypeAlias, TypeVar, cast
 
@@ -443,6 +444,19 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 avg_logprob += log_probs[idx - 1][token].logprob
         return segments
 
+    async def _raise_on_error_finish(
+        self,
+        outputs: AsyncGenerator[RequestOutput, None],
+        request_id: str,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Yield `outputs`, raising `GenerationError` for an output that
+        finishes with `"error"` before the caller uses its text."""
+        async with aclosing(outputs):
+            async for output in outputs:
+                for completion in output.outputs:
+                    self._raise_if_error(completion.finish_reason, request_id)
+                yield output
+
     async def _generate_file_stream(
         self,
         engine_inputs: list[EngineInput],
@@ -454,7 +468,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         data_parallel_rank: int | None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Send a file's chunk prompts, in order, as the inputs of one stream
-        whose input generator ends after the last of them."""
+        whose input generator ends after the last of them.
+
+        The returned outputs raise any exception that ends the stream, and
+        `GenerationError` for an `"error"` finish, so that the route answers
+        with the error instead of a transcript."""
         for engine_input in engine_inputs:
             self._log_inputs(
                 request_id,
@@ -467,7 +485,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             if raw_request is None
             else await self._get_trace_headers(raw_request.headers)
         )
-        return self.engine_client.generate(
+        outputs = self.engine_client.generate(
             _streaming_inputs(engine_inputs),
             sampling_params,
             request_id,
@@ -475,6 +493,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             trace_headers=trace_headers,
             data_parallel_rank=data_parallel_rank,
         )
+        # @spec PSTATE-INPUT-030
+        return self._raise_on_error_finish(outputs, request_id)
 
     async def _create_speech_to_text(
         self,
