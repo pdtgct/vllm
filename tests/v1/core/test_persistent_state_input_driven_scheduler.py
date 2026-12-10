@@ -758,6 +758,25 @@ def test_first_input_served_from_the_deferred_queue_is_scheduled_once(
     assert request.num_computed_tokens == 10
 
 
+# @spec PSTATE-INPUT-014 PSTATE-INPUT-013
+def test_request_behind_a_deferred_waiting_head_that_does_not_fit_runs(
+    monkeypatch,
+):
+    """`x`'s first input leaves 4 tokens of the budget, so `y`'s and then `p`'s
+    are deferred. In the next step `y`'s leaves 4 tokens, so the service stops
+    at `p`'s; `f`, which joined the waiting queue behind `p` after the first
+    step and has no deferred entry, fits those 4 tokens."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=4, max_num_scheduled_tokens=BUDGET
+    )
+    for req_id, num_tokens in (("x", BUDGET - 4), ("y", BUDGET - 4), ("p", 10)):
+        open_input_driven(scheduler, req_id, num_tokens)
+    assert schedules(scheduler, 1) == [{"x": BUDGET - 4}]
+    open_input_driven(scheduler, "f", 4)
+
+    assert schedules(scheduler, 2) == [{"y": BUDGET - 4, "f": 4}, {"p": 10}]
+
+
 # @spec PSTATE-INPUT-015 PSTATE-INPUT-012
 def test_paused_new_passes_over_a_deferred_first_input(monkeypatch):
     """Under `PAUSED_NEW` running streams still run; the first input waits and

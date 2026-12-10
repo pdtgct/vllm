@@ -314,6 +314,7 @@ def test_input_whose_features_exceed_the_encoder_compute_budget_ends_the_stream(
 
     assert [r.new_token_ids for r in reports(outputs, "s")] == [[11]]
     ending = terminal_output(outputs, "s")
+    assert ending.new_token_ids == []
     assert ending.finish_reason == FinishReason.ERROR
     assert ending.error.code == "validation_error"
     assert request.is_finished()
