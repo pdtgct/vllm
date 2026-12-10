@@ -523,9 +523,11 @@ class _InputDrivenEngine:
         end_unread: End the stream before it reads its first input.
         unread_text: With `end_unread`, the text of one report the stream
             sends before it ends.
-        teardown_gate: Awaited when the stream is cancelled, before it ends,
-            as an abort that takes time is; `tearing_down` is set while the
-            stream waits on it.
+        teardown_gate: Awaited when the stream is cancelled or closed, before
+            it ends, as an abort that takes time is; `tearing_down` is set
+            while the stream waits on it.
+        teardown_failure: Raised, after the teardown gate, in place of the
+            cancellation or close that ends the stream.
 
     """
 
@@ -544,6 +546,7 @@ class _InputDrivenEngine:
         end_unread: bool = False,
         unread_text: str | None = None,
         teardown_gate: asyncio.Event | None = None,
+        teardown_failure: Exception | None = None,
     ) -> None:
         self.texts = texts
         self.terminal_reason = terminal_reason
@@ -557,6 +560,7 @@ class _InputDrivenEngine:
         self.end_unread = end_unread
         self.unread_text = unread_text
         self.teardown_gate = teardown_gate
+        self.teardown_failure = teardown_failure
         self.tearing_down = asyncio.Event()
         self.admitting = asyncio.Event()
         self.calls: list[tuple[object, SamplingParams, str]] = []
@@ -605,11 +609,13 @@ class _InputDrivenEngine:
             if self.failure is not None:
                 raise self.failure
             yield _request_output(self.terminal_text, self.terminal_reason)
-        except asyncio.CancelledError:
-            self.cancelled = True
+        except (asyncio.CancelledError, GeneratorExit) as e:
+            self.cancelled = isinstance(e, asyncio.CancelledError)
             if self.teardown_gate is not None:
                 self.tearing_down.set()
                 await self.teardown_gate.wait()
+            if self.teardown_failure is not None:
+                raise self.teardown_failure from e
             raise
         finally:
             self.closed = True
@@ -1323,7 +1329,8 @@ async def test_input_driven_cancelled_route_waits_for_the_stream_to_end(
     serving_cls, monkeypatch
 ):
     """A route cancelled while the stream waits for its admission re-raises
-    the cancellation only after the cancelled stream has ended and closed."""
+    the cancellation only after the cancelled stream has ended and closed,
+    even if it is cancelled again meanwhile."""
     admission_gate = asyncio.Event()
     teardown_gate = asyncio.Event()
     engine = _InputDrivenEngine(
@@ -1341,7 +1348,9 @@ async def test_input_driven_cancelled_route_waits_for_the_stream_to_end(
         await asyncio.wait_for(engine.admitting.wait(), timeout=5)
         route.cancel()
         await asyncio.wait_for(engine.tearing_down.wait(), timeout=5)
-        for _ in range(3):
+        route.cancel()
+        # Enough steps for the route's own abort and re-raise to finish.
+        for _ in range(20):
             await asyncio.sleep(0)
 
         assert not route.done()
@@ -1383,40 +1392,101 @@ async def test_input_driven_closing_the_response_early_closes_the_stream(monkeyp
 
 
 # @spec PSTATE-INPUT-031
+@pytest.mark.asyncio
+async def test_input_driven_cancellation_wins_over_a_failed_close(monkeypatch):
+    """If the caller that closes the response is cancelled while the stream
+    closes, and the stream's close then fails, the caller gets the
+    cancellation, and the close's exception is not left unretrieved."""
+    monkeypatch.setattr(
+        _StubInputDrivenModel,
+        "get_streaming_diarized_parser_cls",
+        classmethod(lambda cls: _IncrementalDiarizedParser),
+    )
+    teardown_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"],
+        teardown_gate=teardown_gate,
+        teardown_failure=RuntimeError("close failed"),
+    )
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    with _loop_errors() as errors:
+        try:
+            response = await _create(
+                serving, stream=True, response_format="diarized_json"
+            )
+            await asyncio.wait_for(anext(response), timeout=5)
+            closer = asyncio.create_task(response.aclose())
+            await asyncio.wait_for(engine.tearing_down.wait(), timeout=5)
+            closer.cancel()
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            assert not closer.done()
+            teardown_gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closer, timeout=5)
+            await _settle()
+
+            assert engine.closed
+            assert _tasks_left() == set()
+            assert errors == []
+        finally:
+            teardown_gate.set()
+
+
+# @spec PSTATE-INPUT-031
 @_SERVING_CLASSES
 @pytest.mark.asyncio
 async def test_input_driven_cancelling_the_response_first_read_cancels_the_stream(
     serving_cls, monkeypatch
 ):
     """Cancelling the response's first read while the first output has not
-    arrived cancels the stream's first read and closes the stream, leaving no
-    task and no unretrieved exception behind."""
+    arrived cancels the stream's first read once and closes the stream; the
+    read re-raises the cancellation only after the stream has ended, even if
+    it is cancelled again meanwhile, and leaves no task and no unretrieved
+    exception behind."""
     first_output_gate = asyncio.Event()
+    teardown_gate = asyncio.Event()
     engine = _InputDrivenEngine(
-        ["hello", " world"], first_output_gate=first_output_gate
+        ["hello", " world"],
+        first_output_gate=first_output_gate,
+        teardown_gate=teardown_gate,
     )
     serving = _input_driven_serving(serving_cls, engine)
     _preprocess_into_two_chunks(serving, monkeypatch)
 
     with _loop_errors() as errors:
-        response = await asyncio.wait_for(
-            _create(serving, stream=True, response_format="json"), timeout=5
-        )
-        reader = asyncio.create_task(anext(response))
-        for _ in range(3):
-            await asyncio.sleep(0)
-        assert not reader.done()
-        reader.cancel()
+        try:
+            response = await asyncio.wait_for(
+                _create(serving, stream=True, response_format="json"), timeout=5
+            )
+            reader = asyncio.create_task(anext(response))
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert not reader.done()
+            reader.cancel()
+            await asyncio.wait_for(engine.tearing_down.wait(), timeout=5)
+            reader.cancel()
+            # Enough steps for an unshielded read to re-raise.
+            for _ in range(20):
+                await asyncio.sleep(0)
 
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(reader, timeout=5)
-        await asyncio.wait_for(response.aclose(), timeout=5)
-        await _settle()
+            assert not reader.done()
+            teardown_gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(reader, timeout=5)
+            await asyncio.wait_for(response.aclose(), timeout=5)
+            await _settle()
 
-        assert engine.cancelled
-        assert engine.closed
-        assert _tasks_left() == set()
-        assert errors == []
+            assert engine.cancelled
+            assert engine.closed
+            assert _tasks_left() == set()
+            assert errors == []
+        finally:
+            first_output_gate.set()
+            teardown_gate.set()
 
 
 # @spec PSTATE-INPUT-031

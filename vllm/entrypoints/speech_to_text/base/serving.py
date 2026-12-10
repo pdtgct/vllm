@@ -12,6 +12,7 @@ from functools import cached_property
 from typing import Final, Literal, TypeAlias, TypeVar, cast
 
 import numpy as np
+from anyio import CancelScope
 from fastapi import Request
 from transformers import PreTrainedTokenizerBase
 
@@ -94,9 +95,101 @@ def asr_inter_chunk_separator(
 
 async def _streaming_inputs(
     engine_inputs: list[EngineInput],
+    admitted: asyncio.Future[None],
 ) -> AsyncGenerator[StreamingInput, None]:
+    """Yield a file's chunk prompts as the inputs of one stream, resolving
+    `admitted` on the first read: `AsyncLLM` reads no input of a stream
+    before the engine admits it."""
+    if not admitted.done():
+        admitted.set_result(None)
     for engine_input in engine_inputs:
         yield StreamingInput(prompt=engine_input)
+
+
+async def _read_first(
+    outputs: AsyncGenerator[RequestOutput, None],
+) -> RequestOutput:
+    return await anext(outputs)
+
+
+def _resolve_admission(
+    admitted: asyncio.Future[None], first_read: asyncio.Task[RequestOutput]
+) -> None:
+    """Done-callback of a stream's first read. If `admitted` is pending,
+    resolve it from how the first read ended; otherwise retrieve the read's
+    exception, which the caller may never await."""
+    if admitted.done():
+        if not first_read.cancelled():
+            first_read.exception()
+        return
+    if first_read.cancelled():
+        admitted.cancel()
+        return
+    exc = first_read.exception()
+    if exc is None or isinstance(exc, StopAsyncIteration):
+        # The first read returned an output, or the stream ended without
+        # one, so the engine admitted the stream.
+        admitted.set_result(None)
+    else:
+        admitted.set_exception(exc)
+
+
+async def _close_file_stream(
+    first_read: asyncio.Task[RequestOutput],
+    outputs: AsyncGenerator[RequestOutput, None],
+) -> None:
+    """Cancel a stream's first read if it is running, wait for it to end, then
+    close the stream's outputs, which closes the engine's generator.
+
+    The closing finishes even if the caller is cancelled while it runs, by a
+    cancel scope or any number of times by `Task.cancel`. The caller's last
+    `Task.cancel` is then raised in place of any exception of the closing; a
+    cancel scope's cancellation is delivered after the closing."""
+
+    async def close() -> None:
+        if not first_read.done():
+            first_read.cancel()
+        await asyncio.wait({first_read})
+        await outputs.aclose()
+
+    closing = asyncio.create_task(close())
+    cancellation: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        while not closing.done():
+            try:
+                await asyncio.wait({closing})
+            except asyncio.CancelledError as e:
+                cancellation = e
+    if cancellation is not None:
+        if not closing.cancelled():
+            closing.exception()
+        try:
+            raise cancellation
+        finally:
+            # Break the cycle through this frame and the traceback.
+            cancellation = None
+    closing.result()
+
+
+async def _outputs_after_admission(
+    first_read: asyncio.Task[RequestOutput],
+    outputs: AsyncGenerator[RequestOutput, None],
+) -> AsyncGenerator[RequestOutput, None]:
+    """Yield the first read's output, then the rest of `outputs`; close the
+    stream when the caller stops reading.
+
+    The first read is shielded so that a cancellation of the caller reaches
+    it only once, through `_close_file_stream`."""
+    try:
+        try:
+            output = await asyncio.shield(first_read)
+        except StopAsyncIteration:
+            return
+        yield output
+        async for output in outputs:
+            yield output
+    finally:
+        await _close_file_stream(first_read, outputs)
 
 
 class SpeechToTextBaseServing(GenerateBaseServing):
@@ -468,7 +561,15 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         data_parallel_rank: int | None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Send a file's chunk prompts, in order, as the inputs of one stream
-        whose input generator ends after the last of them.
+        whose input generator ends after the last of them, and return the
+        stream's outputs once the engine has admitted it.
+
+        `AsyncLLM.generate` asks the engine to admit the stream only when its
+        outputs are first read, so this method starts that read and waits for
+        the admission, not for the first output: the route then answers an
+        admission refusal with its HTTP status, with `stream` as well. It
+        raises the refusal, or the cancellation of the wait, after closing
+        the stream.
 
         The returned outputs raise any exception that ends the stream, and
         `GenerationError` for an `"error"` finish, so that the route answers
@@ -485,16 +586,30 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             if raw_request is None
             else await self._get_trace_headers(raw_request.headers)
         )
-        outputs = self.engine_client.generate(
-            _streaming_inputs(engine_inputs),
-            sampling_params,
-            request_id,
-            lora_request=lora_request,
-            trace_headers=trace_headers,
-            data_parallel_rank=data_parallel_rank,
-        )
+        # @spec PSTATE-ADMIT-026 PSTATE-INPUT-031
+        admitted: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         # @spec PSTATE-INPUT-030
-        return self._raise_on_error_finish(outputs, request_id)
+        outputs = self._raise_on_error_finish(
+            self.engine_client.generate(
+                _streaming_inputs(engine_inputs, admitted),
+                sampling_params,
+                request_id,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                data_parallel_rank=data_parallel_rank,
+            ),
+            request_id,
+        )
+        first_read = asyncio.create_task(_read_first(outputs))
+        first_read.add_done_callback(lambda task: _resolve_admission(admitted, task))
+        try:
+            await admitted
+        except BaseException:
+            if admitted.done() and not admitted.cancelled():
+                admitted.exception()
+            await _close_file_stream(first_read, outputs)
+            raise
+        return _outputs_after_admission(first_read, outputs)
 
     async def _create_speech_to_text(
         self,
