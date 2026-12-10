@@ -126,6 +126,20 @@ def _is_chunk_boundary(
     )
 
 
+def _is_close_end(output: RequestOutput | PoolingRequestOutput | Exception) -> bool:
+    """Whether the output is the terminal output that a persistent-state
+    stream's close produces: a stop with no tokens, which a stop row, holding
+    its stop token, is not."""
+    return (
+        isinstance(output, RequestOutput)
+        and output.finished
+        and all(
+            completion.finish_reason == "stop" and not completion.token_ids
+            for completion in output.outputs
+        )
+    )
+
+
 class StreamingInputOutputCollector(RequestOutputCollector):
     """Collector for streaming-input requests. Doesn't merge across input
     chunk boundaries (a finish_reason on a non-finished output)."""
@@ -143,11 +157,21 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         self.credits: asyncio.Semaphore | None = None
         # An input-driven stream fails only after the outputs it holds.
         self.input_driven = persistent_state_stream_mode == "input_driven"
+        self._close_error: Exception | None = None
+
+    def fail_at_close(self, error: Exception) -> None:
+        """Fail the stream with `error` in place of the terminal output that
+        its close produces; an end that core processes first, such as a stop
+        row, a failed row or an abort, reaches the consumer instead."""
+        self._close_error = error
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
         if self._backlog and isinstance(self._backlog[-1], Exception):
             # The stream has ended behind the outputs it holds.
             return
+        if self._close_error is not None and _is_close_end(output):
+            # @spec PSTATE-END-013
+            output = self._close_error
         if isinstance(output, Exception):
             if self.input_driven and self.output is not None:
                 # @spec PSTATE-END-011

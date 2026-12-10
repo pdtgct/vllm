@@ -54,6 +54,9 @@ _R = TypeVar("_R", default=Any)
 class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
 
+    # The model's `persistent_state_stream_mode`; set from the model config.
+    persistent_state_stream_mode: str = "turn"
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -68,6 +71,9 @@ class LLMEngine:
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        self.persistent_state_stream_mode = (
+            self.model_config.persistent_state_stream_mode
+        )
         self.observability_config = vllm_config.observability_config
 
         tracing_endpoint = self.observability_config.otlp_traces_endpoint
@@ -383,6 +389,14 @@ class LLMEngine:
                 )
                 if outputs.outputs:
                     self.do_log_stats_with_interval()
+
+        # 5) Raise core's refusal of a plain request at its ADD.
+        if self.persistent_state_stream_mode == "input_driven":
+            # @spec PSTATE-ADMIT-032
+            for engine_core_output in outputs.outputs:
+                error = engine_core_output.error
+                if error is not None and error.code == "validation_error":
+                    raise error.to_exception()
 
         return processed_outputs.request_outputs
 

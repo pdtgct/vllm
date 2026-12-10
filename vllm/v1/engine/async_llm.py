@@ -541,13 +541,6 @@ class AsyncLLM(EngineClient):
                 kv_hints,
             )
 
-        if (
-            self.persistent_state_stream_mode == "input_driven"
-            and (refusal := refused_parameter(params, lora_request)) is not None
-        ):
-            # @spec PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-DECL-026
-            raise refusal.to_exception()
-
         # Convert Input --> Request.
         if isinstance(prompt, EngineCoreRequest):
             logger.warning_once(
@@ -856,13 +849,22 @@ class AsyncLLM(EngineClient):
             except Exception as error:
                 # Wrap in InputStreamError so generate() can propagate it
                 # without wrapping in EngineGenerateError.
-                queue.put(InputStreamError(error))
+                if input_driven:
+                    # @spec PSTATE-END-013 PSTATE-HIST-006: the read that failed
+                    # sends no ADD, so no report returns its credit; the close
+                    # follows the inputs sent.
+                    assert queue.credits is not None
+                    queue.credits.release()
+                    queue.fail_at_close(InputStreamError(error))
+                else:
+                    queue.put(InputStreamError(error))
                 errored = True
             finally:
                 queue._input_stream_task = None
-                if state_stream and (cancelled or errored):
-                    # @spec PSTATE-ADMIT-015: the output processor drops the
-                    # stream here, so it ignores the core's terminal output.
+                if state_stream and (cancelled or (errored and not input_driven)):
+                    # @spec PSTATE-ADMIT-015 PSTATE-END-012: the output
+                    # processor drops the stream here, so it ignores the core's
+                    # terminal output.
                     if self.output_processor.abort_requests(
                         [internal_req_id], internal=True
                     ):
@@ -905,6 +907,15 @@ class AsyncLLM(EngineClient):
             raise
         if reason is not None:
             self.output_processor.abort_requests([request_id], internal=True)
+            if (
+                reason == "validation_error"
+                and self.persistent_state_stream_mode == "input_driven"
+            ):
+                # @spec PSTATE-ADMIT-026: the checks before admission cover
+                # every cause core has; the refusal names no parameter.
+                raise VLLMValidationError(
+                    "The stream's parameters are not supported for this model"
+                )
             raise StreamAdmissionError(reason)
         if self.log_requests:
             logger.info("Admitted stream %s.", request_id)

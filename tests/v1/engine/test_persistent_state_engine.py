@@ -13,6 +13,7 @@ streams.
 """
 
 import asyncio
+import functools
 import json
 import queue
 from collections import deque
@@ -54,7 +55,7 @@ from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.engine.protocol import StreamingInput
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.models.config import MambaModelConfig
@@ -97,6 +98,7 @@ DELTA = RequestOutputKind.DELTA
 STUB_ARCH = "StubPersistentStateForCausalLM"
 NO_WARMUP_ARCH = "StubNoWarmupPersistentStateForCausalLM"
 CHUNKED_ARCH = "StubChunkedPrefillPersistentStateForCausalLM"
+INPUT_DRIVEN_ARCH = "StubInputDrivenPersistentStateForCausalLM"
 
 
 def _engine_kwargs(arch: str = STUB_ARCH, **hf_overrides) -> dict:
@@ -123,17 +125,31 @@ def _state_spec(**kwargs) -> MambaSpec:
 # Configuration
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _load_stub_model_plugin():
+def load_stub_models() -> None:
     from vllm.plugins import load_general_plugins
 
     load_general_plugins()
     # The plugin registers STUB_ARCH; register it too where plugins are off.
-    for arch in (STUB_ARCH, NO_WARMUP_ARCH, CHUNKED_ARCH):
+    for arch in (STUB_ARCH, NO_WARMUP_ARCH, CHUNKED_ARCH, INPUT_DRIVEN_ARCH):
         if arch not in ModelRegistry.get_supported_archs():
             ModelRegistry.register_model(
                 arch, f"vllm_add_dummy_model.my_persistent_state:{arch}"
             )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _load_stub_model_plugin():
+    load_stub_models()
+
+
+@functools.cache
+def input_driven_input_processor_of_stub() -> InputProcessor:
+    """The real input processor of the input-driven stub, over the config and
+    tokenizer of `facebook/opt-125m` (no weights)."""
+    load_stub_models()
+    return InputProcessor(
+        EngineArgs(**_engine_kwargs(INPUT_DRIVEN_ARCH)).create_engine_config()
+    )
 
 
 # @spec PSTATE-DECL-011
@@ -803,21 +819,10 @@ async def test_state_stream_is_admitted_before_its_inputs_are_read(monkeypatch):
 
 # @spec PSTATE-ADMIT-020 PSTATE-ADMIT-017 PSTATE-ADMIT-026
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mode", "reason", "status"),
-    [
-        ("turn", "engine_paused", HTTPStatus.SERVICE_UNAVAILABLE),
-        ("turn", "active_limit", HTTPStatus.SERVICE_UNAVAILABLE),
-        ("input_driven", "engine_paused", HTTPStatus.SERVICE_UNAVAILABLE),
-        ("input_driven", "active_limit", HTTPStatus.SERVICE_UNAVAILABLE),
-        ("input_driven", "validation_error", HTTPStatus.BAD_REQUEST),
-    ],
-)
-async def test_refused_admission_raises_before_reading_input(
-    monkeypatch, mode, reason, status
-):
-    """A paused or full engine is worth a retry; a refused admission parameter
-    is the caller's error."""
+@pytest.mark.parametrize("mode", STREAM_MODES)
+@pytest.mark.parametrize("reason", ["engine_paused", "active_limit"])
+async def test_refused_admission_raises_before_reading_input(monkeypatch, mode, reason):
+    """A paused or full engine is worth a retry."""
     llm = _state_llm(monkeypatch, **STREAM_MODES[mode])
     llm.engine_core.admit_stream_async.return_value = reason
     reads: list = []
@@ -826,7 +831,27 @@ async def test_refused_admission_raises_before_reading_input(
         await _consume(llm, _chunks([1], reads=reads))
 
     assert excinfo.value.reason == reason
-    assert excinfo.value.http_status == status
+    assert excinfo.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+    assert not reads
+    assert not _sent(llm)
+    assert not _aborted(llm)
+    assert llm.output_processor.get_num_unfinished_requests() == 0
+
+
+# @spec PSTATE-ADMIT-026 PSTATE-ADMIT-020 PSTATE-ADMIT-017
+@pytest.mark.asyncio
+async def test_admission_refusing_a_parameter_raises_a_validation_error(monkeypatch):
+    """Core refuses with `validation_error` only what `AsyncLLM` checks first;
+    should it still refuse, the error is the caller's, which serving answers
+    with HTTP 400, and names no parameter, since the refusal carries none."""
+    llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
+    llm.engine_core.admit_stream_async.return_value = "validation_error"
+    reads: list = []
+
+    with pytest.raises(VLLMValidationError, match="not supported for this model") as e:
+        await _consume(llm, _chunks([1], reads=reads))
+
+    assert e.value.parameter is None
     assert not reads
     assert not _sent(llm)
     assert not _aborted(llm)
@@ -1465,13 +1490,32 @@ async def test_input_driven_stream_refuses_generate_parameter_before_admission(
     assert not _sent(llm)
 
 
-# @spec PSTATE-DECL-024 PSTATE-DECL-031
+def _assert_closed_after(llm: AsyncLLM, prompts: list[list[int]]) -> None:
+    """The stream's input task sent `prompts` and then the close, and aborted
+    nothing."""
+    assert _sent_prompts(llm)[:-1] == prompts
+    assert [r.resumable for r in _sent(llm)] == [True] * len(prompts) + [False]
+    assert not _aborted(llm)
+
+
+async def _input_error_at_close(llm: AsyncLLM, collector) -> Exception:
+    """Publish the terminal output that the close of `llm`'s stream produces,
+    and return what the collector raises in its place."""
+    _emit(llm, _stream_id(llm), [], FinishReason.STOP, terminal=True)
+    with pytest.raises(async_llm_module.InputStreamError) as raised:
+        await asyncio.wait_for(collector.get(), WATCHDOG)
+    return raised.value.cause
+
+
+# @spec PSTATE-DECL-024 PSTATE-DECL-031 PSTATE-END-013
 @pytest.mark.asyncio
 @pytest.mark.parametrize("position", ["first", "update"])
 @pytest.mark.parametrize(("parameter", "params"), INPUT_DRIVEN_REFUSALS)
 async def test_input_driven_input_carrying_a_refused_parameter_ends_the_stream(
     monkeypatch, parameter, params, position
 ):
+    """After the inputs sent before it, in place of the close's terminal
+    output."""
     llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
     refused = StreamingInput(
         prompt=TokensPrompt(prompt_token_ids=[2]), sampling_params=_params(**params)
@@ -1480,30 +1524,36 @@ async def test_input_driven_input_carrying_a_refused_parameter_ends_the_stream(
 
     collector = await _run_inputs(llm, _chunks(*inputs))
 
-    assert _sent_prompts(llm) == ([] if position == "first" else [[1]])
-    assert _stream_id(llm) in _aborted(llm)
-    with pytest.raises(
-        async_llm_module.InputStreamError,
-        match=f"{parameter} is not supported for this model",
-    ):
-        await asyncio.wait_for(collector.get(), WATCHDOG)
+    _assert_closed_after(llm, [] if position == "first" else [[1]])
+    error = await _input_error_at_close(llm, collector)
+    assert isinstance(error, VLLMValidationError)
+    assert error.parameter == parameter
+    assert re.search(f"{parameter} is not supported for this model", str(error))
+
+
+@pytest.fixture
+def input_driven_input_processor() -> InputProcessor:
+    return input_driven_input_processor_of_stub()
 
 
 # @spec PSTATE-DECL-024 PSTATE-DECL-026
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("parameter", "params"), INPUT_DRIVEN_REFUSALS)
 async def test_plain_request_of_an_input_driven_model_refuses_parameter(
-    monkeypatch, parameter, params
+    monkeypatch, input_driven_input_processor, parameter, params
 ):
-    llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
+    llm = _state_llm(
+        monkeypatch, input_processor=input_driven_input_processor, **INPUT_DRIVEN
+    )
 
     with pytest.raises(
         VLLMValidationError, match=f"{parameter} is not supported for this model"
-    ):
+    ) as raised:
         await llm.add_request(
             "single", TokensPrompt(prompt_token_ids=[1]), _params(**params)
         )
 
+    assert raised.value.parameter == parameter
     assert not _sent(llm)
 
 
@@ -1511,9 +1561,11 @@ async def test_plain_request_of_an_input_driven_model_refuses_parameter(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["stream", "plain_request"])
 async def test_input_driven_model_refuses_a_lora_adapter_before_sending(
-    monkeypatch, kind
+    monkeypatch, input_driven_input_processor, kind
 ):
-    llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
+    llm = _state_llm(
+        monkeypatch, input_processor=input_driven_input_processor, **INPUT_DRIVEN
+    )
     reads: list = []
     prompt = (
         _chunks([1], reads=reads)
@@ -1523,9 +1575,10 @@ async def test_input_driven_model_refuses_a_lora_adapter_before_sending(
 
     with pytest.raises(
         VLLMValidationError, match="lora_request is not supported for this model"
-    ):
+    ) as raised:
         await llm.add_request("ext", prompt, _params(), lora_request=LORA)
 
+    assert raised.value.parameter == "lora_request"
     llm.engine_core.admit_stream_async.assert_not_awaited()
     assert not reads
     assert not _sent(llm)
@@ -1590,7 +1643,7 @@ FIXED_FIELD_CHANGES = [
 """Fixed fields set apart from the stream's parameters, each alone."""
 
 
-# @spec PSTATE-DECL-031 PSTATE-DECL-028
+# @spec PSTATE-DECL-031 PSTATE-DECL-028 PSTATE-END-013
 @pytest.mark.asyncio
 @pytest.mark.parametrize("position", ["first", "update"])
 @pytest.mark.parametrize(("field", "change"), FIXED_FIELD_CHANGES)
@@ -1608,10 +1661,10 @@ async def test_input_driven_input_that_changes_a_fixed_field_ends_the_stream(
         llm, _chunks(*inputs), _params(stop_token_ids=STREAM_STOPS)
     )
 
-    assert _sent_prompts(llm) == ([] if position == "first" else [[1]])
-    assert _stream_id(llm) in _aborted(llm)
-    with pytest.raises(async_llm_module.InputStreamError, match=field):
-        await asyncio.wait_for(collector.get(), WATCHDOG)
+    _assert_closed_after(llm, [] if position == "first" else [[1]])
+    error = await _input_error_at_close(llm, collector)
+    assert isinstance(error, VLLMValidationError)
+    assert error.parameter == field
 
 
 GENERATION_EOS = 50
@@ -1671,44 +1724,34 @@ async def test_input_driven_input_matches_the_stream_as_processing_leaves_it(
     )
 
     await _run_inputs(llm, _chunks(later, later), params)
-    await _run_inputs(differing, _chunks([1], changed), params)
+    collector = await _run_inputs(differing, _chunks([1], changed), params)
 
     assert [r.resumable for r in _sent(llm)] == [True, True, False]
     assert _stream_id(llm) not in _aborted(llm)
-    assert _sent_prompts(differing) == [[1]]
-    assert _stream_id(differing) in _aborted(differing)
+    _assert_closed_after(differing, [[1]])
+    error = await _input_error_at_close(differing, collector)
+    assert isinstance(error, VLLMValidationError)
+    assert error.parameter == "temperature"
 
 
-# @spec PSTATE-END-012 PSTATE-ADMIT-015 PSTATE-ADMIT-016 PSTATE-DECL-031
+# @spec PSTATE-END-012 PSTATE-ADMIT-015 PSTATE-ADMIT-016
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "end", ["validation_error", "input_error", "input_cancelled", "engine_dead"]
-)
+@pytest.mark.parametrize("end", ["input_cancelled", "engine_dead"])
 async def test_frontend_end_of_an_input_driven_stream_does_not_wait_for_reports(
     monkeypatch, end
 ):
     """`AsyncLLM` drops and aborts the stream while its consumer has taken
     none of its outputs; those outputs may be lost.
 
-    Guard for `input_error`, `input_cancelled` and `engine_dead`: passes on
-    the base, which ends a turn stream the same way; the held outputs are
-    ordinary non-final outputs, so the test needs no symbol the mode adds.
-    `validation_error` fails on the base, which accepts the changed
-    temperature (PSTATE-DECL-031)."""
+    Guard: passes on the base, which ends a turn stream the same way; the
+    held outputs are ordinary non-final outputs, so the test needs no symbol
+    the mode adds."""
     llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
-    proceed = asyncio.Event()
 
     async def chunks():
         for token in (1, 2):
             yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=[token]))
-        await proceed.wait()
-        if end == "input_error":
-            raise RuntimeError("source failed")
-        # A temperature other than the stream's.
-        yield StreamingInput(
-            prompt=TokensPrompt(prompt_token_ids=[3]),
-            sampling_params=_params(temperature=0.5),
-        )
+        await asyncio.Event().wait()
 
     collector = await _open(llm, chunks())
     input_task = collector._input_stream_task
@@ -1721,16 +1764,216 @@ async def test_frontend_end_of_an_input_driven_stream_does_not_wait_for_reports(
 
     if end == "input_cancelled":
         input_task.cancel()
-    elif end == "engine_dead":
-        llm.engine_core.feed.put_nowait(EngineDeadError())
-    else:
-        proceed.set()
-
-    if end != "engine_dead":
         await _until(lambda: stream_id in _aborted(llm), "the abort")
         assert not llm.output_processor.has_request(stream_id)
+    else:
+        llm.engine_core.feed.put_nowait(EngineDeadError())
     errors = (async_llm_module.InputStreamError, EngineDeadError)
     assert await _ends_within(collector, 3, errors)
+
+
+def _refused_input(field: str) -> StreamingInput:
+    """An input whose sampling parameters `AsyncLLM` refuses for `field`."""
+    params = dict(logprobs=dict(logprobs=0), temperature=dict(temperature=0.5))
+    return StreamingInput(
+        prompt=TokensPrompt(prompt_token_ids=[3]),
+        sampling_params=_params(**params[field]),
+    )
+
+
+INPUT_TASK_ERRORS = {
+    "refused_field": (_refused_input("logprobs"), VLLMValidationError, "logprobs"),
+    "changed_field": (
+        _refused_input("temperature"),
+        VLLMValidationError,
+        "temperature",
+    ),
+    "empty_input": ([], VLLMValidationError, "prompt"),
+    "unprocessable_input": ([1] * 300, VLLMValidationError, None),
+    "iterator_error": (RuntimeError("source failed"), RuntimeError, None),
+}
+"""How the input task fails on the third read: the input it reads, which
+`AsyncLLM` or `process_inputs` refuses, or the iterator's own exception; the
+exception `generate` raises; and the parameter that exception names."""
+
+
+def _failing_chunks(failure, reads: list | None = None):
+    """Inputs `[1]` and `[2]`, then `failure`: an input, or an exception that
+    the iterator raises."""
+    if isinstance(failure, Exception):
+        return _chunks([1], [2], reads=reads, then=failure)
+    return _chunks([1], [2], failure, [4], reads=reads)
+
+
+async def _consumer(llm: AsyncLLM, chunks, received: list):
+    """Run `generate` over `chunks` in a task that appends each output to
+    `received`."""
+
+    async def consume():
+        async for output in llm.generate(chunks, _params(), "ext"):
+            received.append(output)
+
+    return asyncio.ensure_future(consume())
+
+
+# @spec PSTATE-END-013 PSTATE-END-011 PSTATE-ADMIT-015 PSTATE-TURN-007
+# @spec PSTATE-DECL-024 PSTATE-DECL-031
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", INPUT_TASK_ERRORS)
+async def test_input_task_error_ends_an_input_driven_stream_after_its_inputs(
+    monkeypatch, input_driven_input_processor, failure
+):
+    """The input task sends the close behind the inputs it sent and reads no
+    more; the consumer receives their reports, and then `generate` raises the
+    input task's exception in place of the close's terminal output."""
+    read, error_type, parameter = INPUT_TASK_ERRORS[failure]
+    llm = _state_llm(
+        monkeypatch, input_processor=input_driven_input_processor, **INPUT_DRIVEN
+    )
+    reads: list = []
+    received: list = []
+
+    consumer = await _consumer(llm, _failing_chunks(read, reads), received)
+    await _until(lambda: len(_sent(llm)) == 3, "two inputs and the close")
+    await _let_ready_tasks_run()
+    _assert_closed_after(llm, [[1], [2]])
+    assert len(reads) == (2 if failure == "iterator_error" else 3)
+    stream_id = _stream_id(llm)
+    llm.engine_core.feed.put_nowait(
+        EngineCoreOutputs(
+            outputs=[
+                _report_output(stream_id, [5]),
+                _report_output(stream_id, [6]),
+                EngineCoreOutput(
+                    request_id=stream_id,
+                    new_token_ids=[],
+                    finish_reason=FinishReason.STOP,
+                    terminal=True,
+                ),
+            ]
+        )
+    )
+
+    with pytest.raises(error_type) as raised:
+        await asyncio.wait_for(consumer, WATCHDOG)
+    assert [output.outputs[0].token_ids for output in received] == [[5], [6]]
+    assert not any(output.finished for output in received)
+    if parameter is not None:
+        assert raised.value.parameter == parameter
+
+
+# @spec PSTATE-END-013 PSTATE-HIST-006
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["refused_field", "iterator_error"])
+async def test_input_task_error_returns_the_credit_of_its_read(monkeypatch, failure):
+    """The failed read takes a credit and sends no ADD, so no report returns
+    that credit; with two credits and one input sent, one is free again."""
+    llm = _state_llm(monkeypatch, max_pending=2, **INPUT_DRIVEN)
+    read = INPUT_TASK_ERRORS[failure][0]
+    chunks = (
+        _chunks([1], then=read)
+        if isinstance(read, Exception)
+        else _chunks([1], read, [4])
+    )
+
+    collector = await _run_inputs(llm, chunks)
+
+    _assert_closed_after(llm, [[1]])
+    assert collector.credits is not None and not collector.credits.locked()
+
+
+def _core_end(request_id: str, end: str) -> EngineCoreOutput:
+    """A terminal output that core publishes for its own reason: a stop row,
+    a failed row, the end entry of a stream-ending input or an abort."""
+    if end == "stop_row":
+        return EngineCoreOutput(
+            request_id=request_id,
+            new_token_ids=[EOS_TOKEN_ID],
+            finish_reason=FinishReason.STOP,
+            terminal=True,
+        )
+    if end == "failed_row":
+        return EngineCoreOutput(
+            request_id=request_id,
+            new_token_ids=[],
+            finish_reason=FinishReason.ERROR,
+            terminal=True,
+            error=RequestError(code="model_failure", message="row failed"),
+        )
+    if end == "ending_input":
+        return EngineCoreOutput(
+            request_id=request_id,
+            new_token_ids=[],
+            finish_reason=FinishReason.ERROR,
+            terminal=True,
+            error=RequestError(code="validation_error", message="input refused"),
+        )
+    return EngineCoreOutput(
+        request_id=request_id,
+        new_token_ids=[],
+        finish_reason=FinishReason.ABORT,
+        terminal=True,
+    )
+
+
+# @spec PSTATE-END-013 PSTATE-END-011 PSTATE-END-005 PSTATE-END-009
+# @spec PSTATE-END-002
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before_the_error", "after_the_close"])
+@pytest.mark.parametrize("end", ["stop_row", "failed_row", "ending_input", "abort"])
+async def test_core_end_processed_first_wins_over_the_input_task_error(
+    monkeypatch, end, when
+):
+    """Whichever terminal transition core processes first fixes the outcome.
+    `after_the_close`: the close has reached core, which holds a row in flight
+    and then collects it as a stop row or a failed row, publishes the end
+    entry of an input it queued ahead of the close, or aborts the stream;
+    `generate` delivers that end and does not raise the input task's
+    exception. `before_the_error` is a guard: core ends the stream before the
+    input task fails, so the base passes too."""
+    llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
+    fail = asyncio.Event()
+    received: list = []
+
+    async def chunks():
+        yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=[1]))
+        await fail.wait()
+        raise RuntimeError("source failed")
+
+    consumer = await _consumer(llm, chunks(), received)
+    await _until(lambda: _sent(llm), "the input")
+    stream_id = _stream_id(llm)
+    if when == "before_the_error":
+        _emit(llm, stream_id, [5], FinishReason.INPUT_COMPLETE)
+        llm.engine_core.feed.put_nowait(
+            EngineCoreOutputs(outputs=[_core_end(stream_id, end)])
+        )
+        await _until(lambda: not llm.output_processor.has_request(stream_id), "end")
+        fail.set()
+    else:
+        fail.set()
+        await _until(lambda: len(_sent(llm)) == 2, "the close")
+        _assert_closed_after(llm, [[1]])
+        _emit(llm, stream_id, [5], FinishReason.INPUT_COMPLETE)
+        llm.engine_core.feed.put_nowait(
+            EngineCoreOutputs(outputs=[_core_end(stream_id, end)])
+        )
+
+    if end == "failed_row":
+        with pytest.raises(GenerationError, match="row failed"):
+            await asyncio.wait_for(consumer, WATCHDOG)
+    elif end == "ending_input":
+        with pytest.raises(VLLMValidationError, match="input refused"):
+            await asyncio.wait_for(consumer, WATCHDOG)
+    else:
+        await asyncio.wait_for(consumer, WATCHDOG)
+        last = received[-1]
+        assert last.finished
+        assert last.outputs[0].finish_reason == (
+            "stop" if end == "stop_row" else "abort"
+        )
+    assert received[0].outputs[0].token_ids == [5]
+    assert not received[0].finished
 
 
 # @spec PSTATE-END-012 PSTATE-ADMIT-017

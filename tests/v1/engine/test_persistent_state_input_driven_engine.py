@@ -2,22 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Persistent state at the engine core for an input-driven model: admission
 refusals, stream-ending inputs at the ADD, ends with rows in flight, and plain
-requests through the engine-core process, the in-process client and
-`LLMEngine`.
+requests through the engine-core process, the in-process client, the input
+processor and `LLM`.
 
-Each test runs a bare `EngineCoreProc` over a real scheduler of a model that
-declares the input-driven mode, and steps the scheduler directly; the turn-mode
-rules are in `test_persistent_state_engine.py`.
+The engine-core tests run a bare `EngineCoreProc` over a real scheduler of a
+model that declares the input-driven mode, and step the scheduler directly;
+the input processor is the input-driven stub's own, and `LLM` runs the stub
+on CUDA. The turn-mode rules are in `test_persistent_state_engine.py`.
 """
 
-from collections.abc import Callable, Mapping
+import gc
+import os
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import regex as re
+import torch
 
 import vllm.v1.worker.gpu.sample.logits_processor.loader as logits_loader
+from tests.utils import create_new_process_for_each_test
 from tests.v1.core.test_persistent_state_scheduler import (
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
@@ -32,6 +37,7 @@ from tests.v1.core.test_persistent_state_scheduler import (
 )
 from tests.v1.engine.test_persistent_state_engine import (
     INAPPLICABLE,
+    INPUT_DRIVEN_ARCH,
     _abort_from_eager_queue,
     _abort_from_input_queue,
     _add,
@@ -42,6 +48,7 @@ from tests.v1.engine.test_persistent_state_engine import (
     _core_request,
     _CustomLogitsProcessor,
     _drain_inputs,
+    _engine_kwargs,
     _free_pages,
     _no_tokens,
     _only_output,
@@ -51,10 +58,15 @@ from tests.v1.engine.test_persistent_state_engine import (
     _reject_in_validation,
     _spy_on_grammar_init,
     _stream_request,
+    input_driven_input_processor_of_stub,
+    load_stub_models,
 )
+from vllm import LLM, SamplingParams
 from vllm.config import ParallelConfig
 from vllm.config.fault_tolerance import FaultToleranceConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
+from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache.base import MultiModalCacheMissError
 from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
@@ -62,8 +74,6 @@ from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.core_client import InprocClient
 from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.engine.llm_engine import LLMEngine
-from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.request import Request
 
@@ -774,43 +784,137 @@ def test_in_process_client_raises_a_plain_request_refusal(
         _assert_names_the_field(str(raised.value), field)
 
 
-def _llm_engine(monkeypatch: pytest.MonkeyPatch, **scheduler_kwargs) -> LLMEngine:
-    """An `LLMEngine` over `_in_process_client`'s client, as `LLM` runs one
-    with `VLLM_ENABLE_V1_MULTIPROCESSING=0`, whose input processor only
-    assigns request ids, so it takes engine-core requests."""
-    engine = object.__new__(LLMEngine)
-    engine.engine_core = _in_process_client(monkeypatch, **scheduler_kwargs)
-    engine.input_processor = MagicMock(
-        assign_request_id=InputProcessor.assign_request_id
-    )
-    engine.output_processor = OutputProcessor(
-        None,
-        log_stats=False,
-        persistent_state=True,
-        persistent_state_stream_mode="input_driven",
-    )
-    engine.dp_group = None
-    engine._lora_adapters = {}
-    return engine
-
-
-# @spec PSTATE-ADMIT-023
-@pytest.mark.parametrize("n", [1, 2])
-@pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
-def test_llm_engine_holds_nothing_for_a_plain_request_core_refuses(
-    monkeypatch, carried, scheduler_kwargs, field, n
-):
-    """The refusal reaches the caller and leaves no unfinished request, so
-    the next `LLM.generate` does not wait for one."""
-    engine = _llm_engine(monkeypatch, **scheduler_kwargs)
-    request = _plain_core_request(n=n, **carried)
+# @spec PSTATE-DECL-024 PSTATE-DECL-025
+@pytest.mark.parametrize(
+    ("carried", "field"),
+    [
+        *[pytest.param(carried, field, id=field) for field, carried in REFUSED_FIELDS],
+        pytest.param(dict(lora_request=ADAPTER), "lora_request", id="lora_request"),
+    ],
+)
+def test_input_processor_refuses_a_field_naming_its_parameter(carried, field):
+    """`process_inputs` runs for every request and input that `AsyncLLM` or
+    `LLMEngine` adds, so `LLM.generate` raises under every engine-core
+    client; the field's refusal comes before upstream's own checks of it,
+    such as LoRA support or trace replay being enabled."""
+    processor = input_driven_input_processor_of_stub()
+    lora_request = carried.pop("lora_request", None)
 
     with pytest.raises(VLLMValidationError) as raised:
-        engine.add_request(request.request_id, request, request.sampling_params)
+        processor.process_inputs(
+            "plain",
+            TokensPrompt(prompt_token_ids=[1, 2]),
+            _params(**carried),
+            supported_tasks=("generate",),
+            lora_request=lora_request,
+        )
 
-    assert not engine.has_unfinished_requests()
-    if field is not None:
-        _assert_names_the_field(str(raised.value), field)
+    assert raised.value.parameter == field
+    _assert_names_the_field(str(raised.value), field)
+
+
+# @spec PSTATE-DECL-013 PSTATE-DECL-024
+def test_input_processor_of_a_turn_model_keeps_the_fields():
+    """Guard: passes on the base. A turn model's requests keep logprobs."""
+    load_stub_models()
+    processor = InputProcessor(EngineArgs(**_engine_kwargs()).create_engine_config())
+
+    request = processor.process_inputs(
+        "plain",
+        TokensPrompt(prompt_token_ids=[1, 2]),
+        _params(logprobs=0),
+        supported_tasks=("generate",),
+    )
+
+    assert request.sampling_params is not None
+    assert request.sampling_params.logprobs == 0
+
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"
+)
+
+
+@contextmanager
+def _stub_llm(multiprocessing: bool) -> Iterator[LLM]:
+    """An `LLM` of the input-driven stub, with its engine core in another
+    process or, through `InprocClient`, in this one."""
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "1" if multiprocessing else "0"
+    load_stub_models()
+    # The null block plus one 16-byte state page per running request.
+    llm = LLM(**_engine_kwargs(INPUT_DRIVEN_ARCH), num_gpu_blocks_override=3)
+    try:
+        yield llm
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+        del llm
+        gc.collect()
+
+
+def _generates(llm: LLM) -> bool:
+    """Whether a plain request still completes through `llm`."""
+    [output] = llm.generate(
+        [TokensPrompt(prompt_token_ids=[1, 2])], SamplingParams(max_tokens=2)
+    )
+    return output.finished
+
+
+# @spec PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-ADMIT-023
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("multiprocessing", [True, False])
+@pytest.mark.parametrize(
+    ("carried", "field"),
+    [
+        pytest.param(dict(logprobs=0), "logprobs", id="logprobs"),
+        pytest.param(dict(lora_request=ADAPTER), "lora_request", id="lora_request"),
+    ],
+)
+def test_llm_generate_refuses_a_field_under_every_client(
+    multiprocessing, carried, field
+):
+    """The refusal is raised before the request is sent, so the next call
+    runs."""
+    with _stub_llm(multiprocessing) as llm:
+        lora_request = carried.pop("lora_request", None)
+        with pytest.raises(VLLMValidationError) as raised:
+            llm.generate(
+                [TokensPrompt(prompt_token_ids=[1, 2])],
+                SamplingParams(max_tokens=2, **carried),
+                lora_request=lora_request,
+            )
+
+        assert raised.value.parameter == field
+        assert not llm.llm_engine.has_unfinished_requests()
+        assert _generates(llm)
+
+
+# @spec PSTATE-ADMIT-032 PSTATE-ADMIT-023 PSTATE-DECL-024
+@requires_cuda
+@create_new_process_for_each_test("spawn")
+@pytest.mark.parametrize("multiprocessing", [True, False])
+def test_llm_raises_core_refusal_and_drops_the_rest_of_the_call(multiprocessing):
+    """A request built without `process_inputs` reaches core, which refuses it
+    at its ADD: the engine-core process publishes the refusal, which
+    `LLMEngine.step` raises, and `InprocClient` raises it at the add. Either
+    way the call's other request is dropped and the next call runs."""
+    with _stub_llm(multiprocessing) as llm:
+        engine = llm.llm_engine
+        refused = _core_request("refused", [1, 2])
+        refused.sampling_params = SamplingParams(
+            max_tokens=2, logprobs=0, output_kind=RequestOutputKind.FINAL_ONLY
+        )
+
+        with pytest.raises(VLLMValidationError) as raised:
+            # Core publishes the refusal at the ADD, before the step that runs
+            # the request queued behind it.
+            engine.add_request(refused.request_id, refused, refused.sampling_params)
+            llm.enqueue([TokensPrompt(prompt_token_ids=[3, 4])], SamplingParams())
+            llm.wait_for_completion()
+
+        _assert_names_the_field(str(raised.value), "logprobs")
+        assert not engine.has_unfinished_requests()
+        assert _generates(llm)
 
 
 # @spec PSTATE-DECL-026 PSTATE-ADMIT-031

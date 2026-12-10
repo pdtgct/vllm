@@ -13,19 +13,13 @@ class EngineGenerateError(VLLMServerError):
 
 class StreamAdmissionError(GracefulHTTPError):
     """The engine refused to admit a persistent-state stream, with `reason`
-    `engine_paused` or `active_limit`, which return HTTP 503 (Service
-    Unavailable) so that clients retry, as for a full request queue, or
-    `validation_error`, a parameter an input-driven model refuses, which
-    returns HTTP 400 (Bad Request)."""
+    `engine_paused` or `active_limit`. Returns HTTP 503 (Service Unavailable)
+    so that clients retry, as for a full request queue."""
 
     def __init__(self, reason: str):
-        # @spec PSTATE-ADMIT-026
-        status = (
-            HTTPStatus.BAD_REQUEST
-            if reason == "validation_error"
-            else HTTPStatus.SERVICE_UNAVAILABLE
+        super().__init__(
+            f"Stream admission refused: {reason}", HTTPStatus.SERVICE_UNAVAILABLE
         )
-        super().__init__(f"Stream admission refused: {reason}", status)
         self.reason = reason
 
 
