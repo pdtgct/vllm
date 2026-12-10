@@ -173,7 +173,8 @@ impl RequestSuccessCounters {
     /// Counter for a terminal finish reason.
     fn get(&self, finish_reason: &FinishReason) -> &U64Counter {
         match finish_reason {
-            FinishReason::Stop(_) => &self.stop,
+            // @spec PSTATE-REPORT-018
+            FinishReason::Stop(_) | FinishReason::InputComplete => &self.stop,
             FinishReason::Length => &self.length,
             FinishReason::Abort => &self.abort,
             FinishReason::Error(_) => &self.error,

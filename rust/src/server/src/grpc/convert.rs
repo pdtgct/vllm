@@ -439,6 +439,9 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
             };
             (PbFinishReason::Stop as i32, sr)
         }
+        // @spec PSTATE-REPORT-017: an input-driven model's row ends in an
+        // ordinary token, not an EOS.
+        FinishReason::InputComplete => (PbFinishReason::Stop as i32, None),
         FinishReason::Length => (PbFinishReason::Length as i32, None),
         FinishReason::Error(Some(error)) if error.is_validation_error() => {
             return Err(Status::invalid_argument(error.message.clone()));
