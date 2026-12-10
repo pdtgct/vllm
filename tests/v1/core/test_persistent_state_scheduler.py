@@ -349,6 +349,47 @@ def terminal_output(outputs, req_id: str) -> EngineCoreOutput:
     return output
 
 
+WHISPER = "openai/whisper-large-v3-turbo"
+"""An encoder-decoder model: its prompt does not count its encoder tokens."""
+ENCODER_BUDGET = 2048
+"""An input budget at least the encoder tokens of the model's largest item, so
+that the encoder compute budget equals it."""
+
+
+def encoder_decoder(monkeypatch: pytest.MonkeyPatch, **kwargs):
+    """A scheduler for an input-driven encoder-decoder model whose encoder
+    cache holds more than twice its encoder compute budget, which is the input
+    budget (`ENCODER_BUDGET`); `kwargs` go to `make_scheduler`."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model=WHISPER,
+        max_num_batched_tokens=ENCODER_BUDGET,
+        encoder_cache_size=4 * ENCODER_BUDGET,
+        **kwargs,
+    )
+    assert scheduler.is_encoder_decoder
+    assert scheduler.max_num_encoder_input_tokens == ENCODER_BUDGET
+    return scheduler
+
+
+def over_the_encoder_compute_budget(scheduler, req_id: str, **kwargs) -> Request:
+    """An input of four tokens with two audio items at position 0, each within
+    the encoder compute budget and together over it; `kwargs` go to
+    `stream_input`."""
+    length = ENCODER_BUDGET // 2 + 1
+    request = stream_input(
+        req_id,
+        4,
+        mm_hashes_list=[[f"{req_id}-first", f"{req_id}-second"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=length)] * 2],
+        **kwargs,
+    )
+    for feature in request.mm_features:
+        feature.modality = "audio"
+    return request
+
+
 # Preservation
 
 

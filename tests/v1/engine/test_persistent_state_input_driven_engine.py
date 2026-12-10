@@ -663,12 +663,14 @@ needs and the field its message names."""
 
 
 # @spec PSTATE-ADMIT-023 PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-INPUT-028
+# @spec PSTATE-REPORT-012
 @pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
 def test_engine_core_process_rejects_a_plain_request_at_its_add(
     monkeypatch, carried, scheduler_kwargs, field
 ):
     """The rejection is published at the ADD, before the request joins the
-    waiting queue, and is not terminal: a plain request is not a stream."""
+    waiting queue, in one output whose `terminal` is false, as every output of
+    a plain request is: a plain request is not a stream."""
     core, _ = _core(monkeypatch, **scheduler_kwargs)
 
     _add(core, _input("plain", continuation=False, resumable=False, **carried))

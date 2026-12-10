@@ -11,7 +11,6 @@ every input the stream has applied.
 
 import asyncio
 import gc
-import itertools
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -2257,18 +2256,18 @@ FAILING_STREAMS = {
 fails through its flag."""
 
 
-# @spec PSTATE-FAIL-007 PSTATE-FAIL-008
+# @spec PSTATE-FAIL-007
 @requires_cuda
 @create_new_process_for_each_test("spawn")
 @pytest.mark.parametrize("cudagraph_mode", [None, "FULL_DECODE_ONLY"])
 def test_failure_status_reaches_only_the_row_and_step_that_failed(cudagraph_mode):
     """Under async scheduling, `b`'s failing row runs beside a row of `a` in a
     step that core launched while the step holding `b`'s first row was in
-    flight. Each step takes the next of `max_concurrent_batches` status
-    buffers, round-robin in launch order, so `b`'s first row gets its report
-    and only the failing row ends `b`, with an error, while every row of `a`
-    gets its report. Under `FULL_DECODE_ONLY` the decode rows, the failing one
-    included, run in a replayed graph."""
+    flight. Each step holds one of `max_concurrent_batches` status slots until
+    core processes its output (the stub takes its buffers round-robin), so
+    `b`'s first row gets its report and only the failing row ends `b`, with an
+    error, while every row of `a` gets its report. Under `FULL_DECODE_ONLY`
+    the decode rows, the failing one included, run in a replayed graph."""
     with _in_process_llm(
         INPUT_DRIVEN_ARCH, async_scheduling=True, **_graph_kwargs(cudagraph_mode)
     ) as llm:
@@ -2295,10 +2294,6 @@ def test_failure_status_reaches_only_the_row_and_step_that_failed(cudagraph_mode
     assert driver.terminals["b"].finish_reason == FinishReason.ERROR
     assert driver.reports["a"] == _expected_rows(FAILING_STREAMS["a"], vocab_size)
     assert set(slots) == set(range(num_slots))
-    assert all(
-        (later - earlier) % num_slots == 1
-        for earlier, later in itertools.pairwise(slots)
-    ), slots
     _assert_graphs_replayed(cudagraph_mode, resolved, forwards, steps)
 
 

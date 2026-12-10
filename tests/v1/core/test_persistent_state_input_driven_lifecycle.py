@@ -28,11 +28,13 @@ from .test_persistent_state_scheduler import (
     STOP_TOKEN,
     admission_request,
     close,
+    encoder_decoder,
     free_blocks,
     make_scheduler,
     new_request_data,
     num_rows,
     open_input_driven,
+    over_the_encoder_compute_budget,
     reports,
     rows_runner_output,
     rows_step,
@@ -282,6 +284,30 @@ def test_input_whose_features_exceed_the_encoder_cache_ends_the_stream(monkeypat
             mm_hashes_list=[["large-image"]],
             mm_positions=[[PlaceholderRange(offset=2, length=cache_size + 1)]],
         ),
+    )
+
+    _, outputs = rows_step(scheduler, {"s": [11]})
+
+    assert [r.new_token_ids for r in reports(outputs, "s")] == [[11]]
+    ending = terminal_output(outputs, "s")
+    assert ending.finish_reason == FinishReason.ERROR
+    assert ending.error.code == "validation_error"
+    assert request.is_finished()
+
+
+# @spec PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
+def test_input_whose_features_exceed_the_encoder_compute_budget_ends_the_stream(
+    monkeypatch,
+):
+    """An encoder-decoder model's prompt does not count its encoder tokens: the
+    input's four tokens fit the token budget and its two items fit the encoder
+    cache, but not the encoder compute budget of one step."""
+    scheduler = encoder_decoder(monkeypatch)
+    request = open_input_driven(
+        scheduler,
+        "s",
+        4,
+        over_the_encoder_compute_budget(scheduler, "s", continuation=True),
     )
 
     _, outputs = rows_step(scheduler, {"s": [11]})

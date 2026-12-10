@@ -44,10 +44,12 @@ from .test_persistent_state_scheduler import (
     TOKEN,
     admission_request,
     close,
+    encoder_decoder,
     free_blocks,
     make_scheduler,
     new_request_data,
     open_input_driven,
+    over_the_encoder_compute_budget,
     rows_runner_output,
     rows_step,
     sent_state_pages,
@@ -875,14 +877,21 @@ def test_plain_request_runs_its_prompt_in_one_row(monkeypatch, async_scheduling)
     assert "p" not in scheduler.schedule().num_scheduled_tokens
 
 
-# @spec PSTATE-INPUT-028
-@pytest.mark.parametrize("bound", ["token_budget", "encoder_cache"])
+# @spec PSTATE-INPUT-028 PSTATE-END-001
+@pytest.mark.parametrize("bound", ["token_budget", "encoder_cache", "encoder_compute"])
 def test_plain_request_that_cannot_fit_an_empty_step_is_refused_at_add(
     monkeypatch, bound
 ):
+    """Under `encoder_compute`, an encoder-decoder model's prompt fits the
+    token budget, and its two items fit the encoder cache, but not the encoder
+    compute budget of one step; the base accepts the request and never
+    schedules it."""
     if bound == "token_budget":
         scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
         request = stream_input("p", BUDGET + 1, resumable=False)
+    elif bound == "encoder_compute":
+        scheduler = encoder_decoder(monkeypatch)
+        request = over_the_encoder_compute_budget(scheduler, "p", resumable=False)
     else:
         scheduler = input_driven(
             monkeypatch, model=LLAVA, encoder_cache_size=ENCODER_CACHE, **LARGE
