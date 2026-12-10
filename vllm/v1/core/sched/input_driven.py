@@ -195,7 +195,7 @@ class InputDrivenSchedulerMixin:
         else:
             end = self._input_end(request, stream)
         if end is not None:
-            self._queue_end(stream, end)
+            self._queue_entry(stream, end)
             return
         assert update is not None
         stream.accepted_position_length += request.num_prompt_tokens
@@ -203,9 +203,20 @@ class InputDrivenSchedulerMixin:
             # The first input of an admitted stream becomes its prompt.
             self._update_request_as_session(stream, update)
             return
-        stream.streaming_queue.append(update)
+        self._queue_entry(stream, update)
+
+    def _queue_entry(self, stream: Request, entry: StreamingUpdate | StreamEnd) -> None:
+        """Append `entry`, an input or the end entry of an input-driven stream,
+        to the stream's queue and act on the queue's head: promote an input, or
+        finish the stream at once at an end entry that it has reached with no
+        row in flight. An idle stream that receives an input runs again."""
+        # @spec PSTATE-INPUT-003 PSTATE-END-002 PSTATE-END-004 PSTATE-END-006
+        assert stream.streaming_queue is not None
+        stream.streaming_queue.append(entry)
         self._promote_input(stream)
-        if stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+        if (end := self._finishing_end(stream)) is not None:
+            self._end_parked_stream(stream, end.status, end.error)
+        elif stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             # @spec PSTATE-ADMIT-028: an idle stream runs again.
             self.kv_holding_waiting.remove_request(stream)
             self.deferred_waiting.discard(stream)
@@ -235,6 +246,19 @@ class InputDrivenSchedulerMixin:
             or bool(stream.streaming_queue)
             or stream.num_in_flight_tokens > 0
         )
+
+    def _finishing_end(self, stream: Request) -> StreamEnd | None:
+        """The end entry that an input-driven stream finishes at now: the
+        entry heads the stream's queue, the stream holds no input and it has
+        no row in flight; otherwise None."""
+        # @spec PSTATE-INPUT-003 PSTATE-END-004 PSTATE-END-007
+        queue = stream.streaming_queue
+        if not queue or stream.num_in_flight_tokens > 0 or self._holds_input(stream):
+            return None
+        # Promotion takes every input that reaches the head of such a queue.
+        end = queue[0]
+        assert isinstance(end, StreamEnd)
+        return end
 
     def _input_end(self, request: Request, stream: Request | None) -> StreamEnd | None:
         """The end entry that `request`, an input of an input-driven stream,
@@ -331,23 +355,7 @@ class InputDrivenSchedulerMixin:
         # @spec PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
         stream = self.requests.get(request_id)
         if stream is not None and stream.resumable and self._end_entry(stream) is None:
-            self._queue_end(stream, StreamEnd(status, error, mm_cache_miss_hashes))
-
-    def _queue_end(self, stream: Request, end: StreamEnd) -> None:
-        """Make `end` the end entry of an input-driven stream, or end the
-        stream at once if it has no accepted input left and no row in flight.
-
-        Promotion reaches the end entry once it heads the queue of a stream
-        that holds no input; the stream then ends when core collects its last
-        row in flight.
-        """
-        # @spec PSTATE-END-002 PSTATE-END-004 PSTATE-END-006 PSTATE-INPUT-003
-        assert stream.streaming_queue is not None
-        if self._has_accepted_work(stream):
-            stream.streaming_queue.append(end)
-            self._promote_input(stream)
-        else:
-            self._end_parked_stream(stream, end.status, end.error)
+            self._queue_entry(stream, StreamEnd(status, error, mm_cache_miss_hashes))
 
     def _deferred_input_eligible(self, request: Request) -> bool:
         """Whether no gate other than a budget holds back the input of
@@ -390,8 +398,8 @@ class InputDrivenSchedulerMixin:
         it holds none and has run its first input: bind the request to the
         compacted layout, the frontier token and the input.
 
-        An end entry at the head stays queued: the stream ends when its last
-        row in flight is collected.
+        An end entry at the head stays queued: the stream finishes at it once
+        it has no row in flight (`_finishing_end`).
         """
         # @spec PSTATE-INPUT-003 PSTATE-INPUT-004 PSTATE-INPUT-005
         # @spec PSTATE-INPUT-025 PSTATE-HIST-002 PSTATE-HIST-008
@@ -652,12 +660,8 @@ class InputDrivenSchedulerMixin:
             Whether the stream left `running`; the caller enqueues an idle one.
 
         """
-        if stream.num_in_flight_tokens > 0 or self._holds_input(stream):
-            return False
-        if stream.streaming_queue:
+        if (end := self._finishing_end(stream)) is not None:
             # @spec PSTATE-END-004 PSTATE-END-007 PSTATE-PAGE-004
-            end = stream.streaming_queue[0]
-            assert isinstance(end, StreamEnd)
             stream.status = end.status
             kv_transfer_params, ec_transfer_params = self._free_request(stream)
             outputs.append(
@@ -675,6 +679,8 @@ class InputDrivenSchedulerMixin:
                 )
             )
             return True
+        if self._has_accepted_work(stream):
+            return False
         # @spec PSTATE-ADMIT-027 PSTATE-ADMIT-030
         stream.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1

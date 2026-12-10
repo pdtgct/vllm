@@ -2208,6 +2208,26 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             message=f"Invalid structured outputs: {grammar}",
         )
 
+    def _add_failed_row_errors(
+        self, req_ids: Iterable[str], request_errors: dict[str, RequestError]
+    ) -> None:
+        """Record in `request_errors` the error of each unfinished request in
+        `req_ids`, whose state the model could not advance."""
+        # @spec PSTATE-FAIL-002 PSTATE-FAIL-013
+        for req_id in req_ids:
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            logger.warning(
+                "Request %s: the model could not advance the request's state.",
+                req_id,
+            )
+            request_errors[req_id] = RequestError(
+                code="model_failure",
+                message="The model could not advance the request's state",
+                retryable=False,
+            )
+
     def _end_parked_stream(
         self,
         request: Request,
@@ -2998,6 +3018,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
         if failed_req_ids:
             # finish_requests ignores an id the scheduler no longer holds.
+            self._add_failed_row_errors(failed_req_ids, request_errors)
             error_req_ids.update(failed_req_ids)
         if row_bound_exceeded_req_ids:
             self._add_row_bound_errors(row_bound_exceeded_req_ids, request_errors)
@@ -3327,12 +3348,15 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 self._installed_encoder_input_ids(new_request.mm_features)
             )
         if cached_requests is not None:
-            # @spec PSTATE-INPUT-020: a delivery replaces the row's features.
+            # @spec PSTATE-INPUT-020: a delivery rewrites the row's tokens and
+            # empties its features; the delivered ones are added below.
             for req_id in cached_requests.new_prompt_token_ids:
-                self._pending_encoder_input_ids[req_id] = (
-                    self._installed_encoder_input_ids(
-                        cached_requests.new_mm_features.get(req_id, ())
-                    )
+                self._pending_encoder_input_ids[req_id] = set()
+            # Features appended to running requests extend the worker features.
+            for req_id, features in cached_requests.new_mm_features.items():
+                start = len(self.requests[req_id].mm_features) - len(features)
+                self._pending_encoder_input_ids.setdefault(req_id, set()).update(
+                    start + i for i in self._installed_encoder_input_ids(features)
                 )
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}

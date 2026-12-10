@@ -743,9 +743,13 @@ def _audio_feature(identifier: str, data=None) -> MultiModalFeatureSpec:
     )
 
 
-def _delivery(features: list[MultiModalFeatureSpec]) -> SchedulerOutput:
+def _delivery(
+    features: list[MultiModalFeatureSpec], *, layout: bool = True
+) -> SchedulerOutput:
     """A step that delivers `LAYOUT` and `features` to the kept row of the
-    input-driven stream "s", whose model ignores positions."""
+    input-driven stream "s", whose model ignores positions; without `layout`,
+    the step sends `features` alone, as vllm#68539 appends features to a row
+    that keeps its tokens."""
     cached = CachedRequestData(
         req_ids=["s"],
         new_token_ids=[[]],
@@ -753,7 +757,7 @@ def _delivery(features: list[MultiModalFeatureSpec]) -> SchedulerOutput:
         num_computed_tokens=[1],
         num_output_tokens=[0],
         new_mm_features={"s": features},
-        new_prompt_token_ids={"s": list(LAYOUT)},
+        new_prompt_token_ids={"s": list(LAYOUT)} if layout else {},
         new_position_offsets={},
     )
     return dataclasses.replace(
@@ -847,15 +851,40 @@ def _delivery_runner(monkeypatch, events: list[str]) -> GPUModelRunner:
 
 # @spec PSTATE-INPUT-021
 @requires_cuda
-def test_delivery_replaces_the_streams_encoder_cache_features(monkeypatch):
+def test_delivery_empties_the_streams_encoder_cache_features_then_appends(
+    monkeypatch,
+):
+    """The rewrite of the row's tokens empties the stream's entry, which then
+    holds exactly the delivered features."""
     runner = _delivery_runner(monkeypatch, [])
+    assert runner.encoder_cache is not None
+    entry = runner.encoder_cache.mm_features["s"]
     delivered = [_audio_feature("second"), _audio_feature("third")]
 
     with pytest.raises(_StopBeforeBatch):
         runner.execute_model(_delivery(delivered))
 
+    assert runner.encoder_cache.mm_features["s"] is entry
+    assert entry == delivered
+
+
+# @spec PSTATE-INPUT-019 PSTATE-INPUT-021
+@requires_cuda
+def test_new_mm_features_without_a_layout_append_to_the_streams_features(
+    monkeypatch,
+):
+    """`new_mm_features` keeps the meaning vllm#68539 gives it: the worker
+    appends the features to the request's entry, which only a rewrite of the
+    row's tokens empties."""
+    runner = _delivery_runner(monkeypatch, [])
     assert runner.encoder_cache is not None
-    assert runner.encoder_cache.mm_features["s"] == delivered
+    [first] = runner.encoder_cache.mm_features["s"]
+    appended = _audio_feature("second")
+
+    with pytest.raises(_StopBeforeBatch):
+        runner.execute_model(_delivery([appended], layout=False))
+
+    assert runner.encoder_cache.mm_features["s"] == [first, appended]
 
 
 # @spec PSTATE-INPUT-021 PSTATE-INPUT-022

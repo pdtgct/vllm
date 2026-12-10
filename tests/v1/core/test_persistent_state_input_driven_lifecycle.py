@@ -14,6 +14,7 @@ import logging
 import pytest
 
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.outputs import RequestError
 from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -23,6 +24,7 @@ from .test_persistent_state_scheduler import (
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
     MAX_MODEL_LEN,
+    MODEL_FAILURE_MESSAGE,
     REPEATS,
     ROW_BOUND,
     STOP_TOKEN,
@@ -665,6 +667,34 @@ def test_overflow_ends_the_request_with_a_row_bound_error(monkeypatch, plain):
     assert ending.terminal is not plain
 
 
+# @spec PSTATE-FAIL-013 PSTATE-FAIL-015 PSTATE-FAIL-002
+@pytest.mark.parametrize("plain", [False, True], ids=["stream", "plain_request"])
+def test_failed_row_ends_the_request_with_a_model_failure_error(
+    monkeypatch, caplog_vllm, plain
+):
+    scheduler = make_scheduler(monkeypatch, facts=INPUT_DRIVEN_FACTS)
+    if plain:
+        request = plain_request("r")
+        scheduler.add_request(request)
+    else:
+        request = open_input_driven(scheduler, "r", 4, 5)
+
+    _, outputs = rows_step(scheduler, {"r": [11]}, failed={"r"})
+
+    assert request.status == RequestStatus.FINISHED_ERROR
+    [ending] = outputs_for(outputs, "r")
+    assert ending.finish_reason == FinishReason.ERROR
+    assert ending.new_token_ids == []
+    assert ending.error == RequestError(
+        code="model_failure", message=MODEL_FAILURE_MESSAGE, retryable=False
+    )
+    assert ending.terminal is not plain
+    assert any(
+        r.levelno == logging.WARNING and "Request r:" in r.getMessage()
+        for r in caplog_vllm.records
+    )
+
+
 # @spec PSTATE-FAIL-015 PSTATE-REPORT-005
 def test_failure_collected_for_a_row_in_flight_ends_only_its_stream(monkeypatch):
     scheduler = make_scheduler(
@@ -681,7 +711,10 @@ def test_failure_collected_for_a_row_in_flight_ends_only_its_stream(monkeypatch)
     second_outputs = collect(scheduler, second, {"failed": [12], "healthy": [22]})
 
     assert failed.status == RequestStatus.FINISHED_ERROR
-    assert [o.terminal for o in outputs_for(first_outputs, "failed")] == [True]
+    [ending] = outputs_for(first_outputs, "failed")
+    assert ending.terminal
+    assert ending.error is not None
+    assert ending.error.code == "model_failure"
     assert not outputs_for(second_outputs, "failed")
     assert [r.new_token_ids for r in reports(first_outputs, "healthy")] == [[21]]
     assert [r.new_token_ids for r in reports(second_outputs, "healthy")] == [[22]]

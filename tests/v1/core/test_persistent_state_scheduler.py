@@ -12,13 +12,16 @@ helpers below serve the input-driven stream tests in the sibling
 `test_persistent_state_input_driven_*` files.
 """
 
+import logging
 import math
 
 import pytest
 import torch
 
 from vllm.config import ModelConfig
+from vllm.exceptions import GenerationError
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.outputs import RequestError
 from vllm.sampling_params import (
     RepetitionDetectionParams,
     RequestOutputKind,
@@ -1572,6 +1575,41 @@ def test_reported_failure_finishes_only_its_request_before_its_tokens_and_stop(
     assert emitted["failed"].finish_reason == FinishReason.ERROR
     assert emitted["failed"].new_token_ids == []
     assert emitted["healthy"].new_token_ids == [TOKEN]
+
+
+MODEL_FAILURE_MESSAGE = "The model could not advance the request's state"
+"""The message of the `RequestError` a failed row carries (PSTATE-FAIL-002)."""
+
+
+# @spec PSTATE-FAIL-002
+@pytest.mark.parametrize("parked", [False, True], ids=["running", "parked"])
+def test_reported_failure_carries_a_model_failure_error(
+    monkeypatch, caplog_vllm, parked
+):
+    """The finished output carries a `model_failure` error that is not
+    retryable, so a client raises `GenerationError`, and core logs a warning
+    that names the request."""
+    scheduler = make_scheduler(monkeypatch)
+    if parked:
+        open_stream(scheduler, "stream-7", 4, [EOS])
+        scheduler.add_request(stream_input("other", 4))
+    else:
+        scheduler.add_request(stream_input("stream-7", 4))
+
+    _, outputs = step(scheduler, failed_req_ids={"stream-7"})
+
+    output = finished_output(outputs, "stream-7")
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.new_token_ids == []
+    assert output.error == RequestError(
+        code="model_failure", message=MODEL_FAILURE_MESSAGE, retryable=False
+    )
+    assert type(output.error.to_exception()) is GenerationError
+    assert [
+        r.getMessage()
+        for r in caplog_vllm.records
+        if r.levelno == logging.WARNING and "stream-7" in r.getMessage()
+    ] == ["Request stream-7: the model could not advance the request's state."]
 
 
 # @spec PSTATE-FAIL-002

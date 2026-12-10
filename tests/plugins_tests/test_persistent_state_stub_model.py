@@ -2195,13 +2195,17 @@ def test_input_driven_stream_keeps_its_rows_and_page_through_deliveries_and_idle
     assert page in after
 
 
+MODEL_FAILURE = (FinishReason.ERROR, "model_failure")
+"""The finish reason and error code of a row the model reports failed
+(PSTATE-FAIL-002)."""
+
 FAIL_INPUTS = [[10, 20, 30], [40, stub.FAIL_TOKEN], [50], [60, 70]]
 """A row that fails through its flag, behind a row that reports and ahead of
 two inputs whose rows a batch queue of depth 3 launches before core collects
 the failure."""
 
 
-# @spec PSTATE-FAIL-005 PSTATE-FAIL-009 PSTATE-ASYNC-008
+# @spec PSTATE-FAIL-005 PSTATE-FAIL-009 PSTATE-ASYNC-008 PSTATE-FAIL-002
 @requires_cuda
 @create_new_process_for_each_test("spawn")
 def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
@@ -2246,7 +2250,7 @@ def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
     assert row_counts[2:] == [0, 0]
     assert driver.reports["s"] == [row]
     assert driver.published("s") == row
-    assert driver.terminals["s"].finish_reason == FinishReason.ERROR
+    assert _finish(driver.terminals["s"]) == MODEL_FAILURE
     assert values == (_expected_page(FAIL_INPUTS[:1])[0], stub.FAILED)
 
 
@@ -2293,7 +2297,7 @@ def test_failure_status_reaches_only_the_row_and_step_that_failed(cudagraph_mode
     assert "b" in driver.overlaps[failing_step], driver.batches
     assert "a" in driver.batches[failing_step]
     assert driver.reports["b"] == _expected_rows(FAILING_STREAMS["b"][:1], vocab_size)
-    assert driver.terminals["b"].finish_reason == FinishReason.ERROR
+    assert _finish(driver.terminals["b"]) == MODEL_FAILURE
     assert driver.reports["a"] == _expected_rows(FAILING_STREAMS["a"], vocab_size)
     assert set(slots) == set(range(num_slots))
     _assert_graphs_replayed(cudagraph_mode, resolved, forwards, steps)

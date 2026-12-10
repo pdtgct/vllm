@@ -152,11 +152,13 @@ class CachedRequestData:
     # @spec PSTATE-INPUT-019: an input delivered to the kept row of an
     # input-driven stream, keyed by request id; a request with nothing to
     # deliver is absent from all three.
-    # The delivered input's features.
+    # Features the worker appends to the request's features: the delivered
+    # input's.
     new_mm_features: dict[str, list[MultiModalFeatureSpec]] = field(
         default_factory=dict
     )
     # The row's compacted layout: the frontier token, then the input's tokens.
+    # The worker empties the request's features before it appends the new ones.
     new_prompt_token_ids: dict[str, list[int]] = field(default_factory=dict)
     # `Request.position_offset`, for a model that reads positions.
     new_position_offsets: dict[str, int] = field(default_factory=dict)

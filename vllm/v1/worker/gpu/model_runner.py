@@ -1450,8 +1450,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # @spec PSTATE-INPUT-021 PSTATE-INPUT-023 PSTATE-HIST-012: an input
         # delivered to the kept row of an input-driven stream replaces the row's
         # tokens with the compacted layout, whose first token the row has
-        # computed, and the row's features with the input's. The model-state,
-        # block-table and sampler rows stay as they are.
+        # computed, and empties the row's features, to which the input's are
+        # appended below. The model-state, block-table and sampler rows stay as
+        # they are.
         for req_id, layout in reqs.new_prompt_token_ids.items():
             self.req_states.replace_prompt(
                 req_id,
@@ -1460,9 +1461,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 position_offset=reqs.new_position_offsets.get(req_id, 0),
             )
             if self.encoder_cache is not None:
-                self.encoder_cache.add_request(
-                    req_id, reqs.new_mm_features.get(req_id, [])
-                )
+                self.encoder_cache.mm_features[req_id].clear()
+        # @spec PSTATE-INPUT-019
+        if self.encoder_cache is not None:
+            for req_id, new_mm_features in reqs.new_mm_features.items():
+                self.encoder_cache.mm_features[req_id].extend(new_mm_features)
 
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
