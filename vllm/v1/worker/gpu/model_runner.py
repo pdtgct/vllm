@@ -1911,6 +1911,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    @functools.cached_property
     def _is_input_driven(self) -> bool:
         # @spec PSTATE-DECL-019: the stream mode of every state request.
         return (
@@ -1929,7 +1930,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens: torch.Tensor | None = None,
     ) -> None:
         # Update the number of computed tokens.
-        if self._is_input_driven():
+        if self._is_input_driven:
             # @spec PSTATE-ASYNC-012: a row's tokens are never its input, so the
             # row stores none of them and advances by its input alone.
             assert query_start_loc is not None
@@ -2438,7 +2439,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
-        input_driven = self._is_input_driven()
+        input_driven = self._is_input_driven
         row_bound_exceeded = None
         if input_driven:
             # @spec PSTATE-FAIL-011: a count outside the row is invalid. Zero it

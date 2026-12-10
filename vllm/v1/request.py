@@ -272,7 +272,7 @@ class Request:
         # Tokens compaction dropped; the worker adds it to each position.
         self.position_offset = 0
         # The positions an input-driven stream's accepted inputs reach: the sum
-        # of their lengths (PSTATE-INPUT-026).
+        # of their lengths.
         self.accepted_position_length = 0
 
         # If True, request should be aborted immediately after being added to

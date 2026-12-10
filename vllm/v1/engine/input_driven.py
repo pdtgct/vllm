@@ -36,9 +36,10 @@ def not_supported(parameter: str) -> ParameterRefusal:
     return ParameterRefusal(parameter, f"{parameter} is not supported for this model")
 
 
+# @spec PSTATE-DECL-027
 _NOT_FIXED = frozenset(
     {
-        # Refused for every request (PSTATE-DECL-024).
+        # Refused for every request.
         "structured_outputs",
         "min_tokens",
         "repetition_detection",
@@ -47,8 +48,8 @@ _NOT_FIXED = frozenset(
         "logprob_token_ids",
         "prompt_logprobs",
         "prompt_logprob_token_ids",
-        # Refused for a stream by `AsyncLLM` (PSTATE-DECL-007); core refuses
-        # the history readers among them and leaves the rest to the client.
+        # Refused for a stream by `AsyncLLM`; core refuses the history readers
+        # among them and leaves the rest to the client.
         "n",
         "output_kind",
         "stop",
@@ -57,7 +58,7 @@ _NOT_FIXED = frozenset(
         "repetition_penalty",
         "bad_words",
         "thinking_token_budget",
-        # Ignored, or derived and internal (PSTATE-DECL-027).
+        # Ignored, or derived and internal.
         "max_tokens",
         "flat_logprobs",
         "prompt_logprob_start",
