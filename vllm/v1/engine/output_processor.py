@@ -130,20 +130,35 @@ class StreamingInputOutputCollector(RequestOutputCollector):
     """Collector for streaming-input requests. Doesn't merge across input
     chunk boundaries (a finish_reason on a non-finished output)."""
 
-    def __init__(self, output_kind: RequestOutputKind, request_id: str):
+    def __init__(
+        self,
+        output_kind: RequestOutputKind,
+        request_id: str,
+        persistent_state_stream_mode: str = "turn",
+    ):
         super().__init__(output_kind, request_id)
-        self._backlog: deque[RequestOutput] = deque()
+        self._backlog: deque[RequestOutput | Exception] = deque()
         # A persistent-state stream's input credits: one returns when the
         # consumer takes the output that ends a turn (PSTATE-HIST-006).
         self.credits: asyncio.Semaphore | None = None
+        # An input-driven stream fails only after the outputs it holds.
+        self.input_driven = persistent_state_stream_mode == "input_driven"
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+        if self._backlog and isinstance(self._backlog[-1], Exception):
+            # The stream has ended behind the outputs it holds.
+            return
         if isinstance(output, Exception):
+            if self.input_driven and self.output is not None:
+                # @spec PSTATE-END-011
+                self._backlog.append(output)
+                return
             self._backlog.clear()
         elif self._backlog or _is_chunk_boundary(self.output):
             assert isinstance(output, RequestOutput)
-            if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
-                self._backlog[-1].add(output, aggregate=self.aggregate)
+            last = self._backlog[-1] if self._backlog else None
+            if isinstance(last, RequestOutput) and not _is_chunk_boundary(last):
+                last.add(output, aggregate=self.aggregate)
             else:
                 self._backlog.append(output)
             return
@@ -601,6 +616,7 @@ class OutputProcessor:
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
         persistent_state: bool = False,
+        persistent_state_stream_mode: str = "turn",
     ):
         self.log_stats = log_stats
         self.tokenizer = tokenizer
@@ -612,6 +628,7 @@ class OutputProcessor:
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
         self.persistent_state = persistent_state
+        self.input_driven = persistent_state_stream_mode == "input_driven"
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -870,6 +887,7 @@ class OutputProcessor:
                     req_state.track_weight_version(weight_version)
                 # 2) Detokenize the token ids into text and perform stop checks.
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
+                # @spec PSTATE-REPORT-007: a completion report decodes every token.
                 stop_string = req_state.detokenizer.update(
                     new_token_ids, finish_reason == FinishReason.STOP
                 )
@@ -1072,6 +1090,7 @@ class OutputProcessor:
             req_state.stats,
             self.lora_states,
             req_state.lora_name,
+            input_driven=self.input_driven,
         )
 
     def _update_stats_from_finished(
