@@ -2,23 +2,26 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Persistent state at the engine core for an input-driven model: admission
 refusals, stream-ending inputs at the ADD, ends with rows in flight, and plain
-requests through the engine-core process and the in-process client.
+requests through the engine-core process, the in-process client and
+`LLMEngine`.
 
 Each test runs a bare `EngineCoreProc` over a real scheduler of a model that
 declares the input-driven mode, and steps the scheduler directly; the turn-mode
 rules are in `test_persistent_state_engine.py`.
 """
 
-import re
 from collections.abc import Callable, Mapping
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+import regex as re
 
 import vllm.v1.worker.gpu.sample.logits_processor.loader as logits_loader
 from tests.v1.core.test_persistent_state_scheduler import (
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
+    MAX_MODEL_LEN,
     REPEATS,
     STATE_FACTS,
     TOKEN,
@@ -58,6 +61,9 @@ from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
 from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.request import Request
 
@@ -549,6 +555,37 @@ def test_end_entry_reaching_an_admitted_stream_finishes_it_at_its_add(
     _assert_ended_after_free(core, free_pages, finish_reason, code)
 
 
+# @spec PSTATE-ADMIT-018 PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
+# @spec PSTATE-INPUT-026 PSTATE-PAGE-004
+@pytest.mark.parametrize(
+    ("num_tokens", "scheduler_kwargs", "finish_reason", "code"),
+    [
+        pytest.param(MAX_MODEL_LEN, {}, FinishReason.LENGTH, None, id="position_limit"),
+        pytest.param(
+            9,
+            dict(max_num_scheduled_tokens=8),
+            FinishReason.ERROR,
+            "validation_error",
+            id="unfit",
+        ),
+    ],
+)
+def test_opening_add_whose_input_ends_the_stream_finishes_it_at_its_add(
+    monkeypatch, num_tokens, scheduler_kwargs, finish_reason, code
+):
+    """The opener's own input is the end entry of a stream with no accepted
+    input, so the ADD publishes the one terminal output, after the free, and
+    the stream's admission leaves no reservation: the single row is free."""
+    core, free_pages = _core(monkeypatch, max_num_seqs=1, **scheduler_kwargs)
+
+    _add(core, _input(num_tokens=num_tokens, continuation=False))
+
+    assert not core.scheduler.has_request("s")
+    output = _assert_ended_after_free(core, free_pages, finish_reason)
+    assert (output.error.code if output.error is not None else None) == code
+    assert core.scheduler.stream_admission_refusal() is None
+
+
 # @spec PSTATE-END-001 PSTATE-ADMIT-022 PSTATE-TURN-006
 def test_continuation_for_an_unheld_stream_is_dropped_before_any_end_check(
     monkeypatch,
@@ -710,6 +747,45 @@ def test_in_process_client_raises_a_plain_request_refusal(
         client.add_request(_plain_core_request(**carried))
 
     assert not client.engine_core.scheduler.has_request("plain")
+    if field is not None:
+        _assert_names_the_field(str(raised.value), field)
+
+
+def _llm_engine(monkeypatch: pytest.MonkeyPatch, **scheduler_kwargs) -> LLMEngine:
+    """An `LLMEngine` over `_in_process_client`'s client, as `LLM` runs one
+    with `VLLM_ENABLE_V1_MULTIPROCESSING=0`, whose input processor only
+    assigns request ids, so it takes engine-core requests."""
+    engine = object.__new__(LLMEngine)
+    engine.engine_core = _in_process_client(monkeypatch, **scheduler_kwargs)
+    engine.input_processor = MagicMock(
+        assign_request_id=InputProcessor.assign_request_id
+    )
+    engine.output_processor = OutputProcessor(
+        None,
+        log_stats=False,
+        persistent_state=True,
+        persistent_state_stream_mode="input_driven",
+    )
+    engine.dp_group = None
+    engine._lora_adapters = {}
+    return engine
+
+
+# @spec PSTATE-ADMIT-023
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize(("carried", "scheduler_kwargs", "field"), PLAIN_REFUSALS)
+def test_llm_engine_holds_nothing_for_a_plain_request_core_refuses(
+    monkeypatch, carried, scheduler_kwargs, field, n
+):
+    """The refusal reaches the caller and leaves no unfinished request, so
+    the next `LLM.generate` does not wait for one."""
+    engine = _llm_engine(monkeypatch, **scheduler_kwargs)
+    request = _plain_core_request(n=n, **carried)
+
+    with pytest.raises(VLLMValidationError) as raised:
+        engine.add_request(request.request_id, request, request.sampling_params)
+
+    assert not engine.has_unfinished_requests()
     if field is not None:
         _assert_names_the_field(str(raised.value), field)
 
