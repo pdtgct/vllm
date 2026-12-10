@@ -927,6 +927,7 @@ def test_llm_raises_core_refusal_and_drops_the_rest_of_the_call(multiprocessing)
         assert not engine.has_unfinished_requests()
         assert not engine.output_processor.request_states
         assert not engine.output_processor.parent_requests
+        assert not engine.output_processor.external_req_ids
         assert _generates(llm)
 
 
@@ -1066,6 +1067,7 @@ def test_failed_call_drops_the_parent_of_a_request_with_n_above_one(monkeypatch)
 
     assert not output_processor.request_states
     assert not output_processor.parent_requests
+    assert not output_processor.external_req_ids
     assert _generates(llm)
 
 
