@@ -2765,6 +2765,7 @@ class Scheduler(SchedulerInterface):
 
         # @spec PSTATE-FAIL-002
         failed_req_ids = model_runner_output.failed_req_ids
+        row_bound_exceeded_req_ids = model_runner_output.row_bound_exceeded_req_ids
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -2814,6 +2815,10 @@ class Scheduler(SchedulerInterface):
             if failed_req_ids and req_id in failed_req_ids:
                 # The model could not advance this row's state: finished as an
                 # error below, without this step's tokens and stop.
+                continue
+            if row_bound_exceeded_req_ids and req_id in row_bound_exceeded_req_ids:
+                # @spec PSTATE-FAIL-013: the row overflowed the row bound;
+                # finished as an error below, without its tokens.
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
@@ -2897,7 +2902,15 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
-            if new_token_ids:
+            if self.input_driven:
+                # @spec PSTATE-ASYNC-010 PSTATE-ASYNC-011: the row's tokens join
+                # nothing; only a stop in them changes the request.
+                new_token_ids, stopped = self._stop_row(request, new_token_ids)
+                if not stopped and not request.resumable:
+                    # @spec PSTATE-REPORT-012: a plain request ends with its row.
+                    request.status = RequestStatus.FINISHED_INPUT_COMPLETE
+                    stopped = True
+            elif new_token_ids:
                 has_output_placeholders = request.num_output_placeholders > 0
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
@@ -2957,6 +2970,8 @@ class Scheduler(SchedulerInterface):
             should_emit_output = bool(
                 new_token_ids or pooler_output is not None or stopped
             )
+            # @spec PSTATE-REPORT-002: a row with no tokens reports too.
+            should_emit_output = should_emit_output or self.input_driven
             if self.aux_output_connector is not None and should_emit_output:
                 routed_experts = self.aux_output_connector.take_output(
                     request, model_runner_output.aux_output_connector_output
@@ -3020,6 +3035,10 @@ class Scheduler(SchedulerInterface):
                         self.resumed_streaming_sessions.add(request)
                 else:
                     stopped_preempted_reqs.add(request)
+            elif self.input_driven:
+                # @spec PSTATE-REPORT-002 PSTATE-REPORT-004: the completion
+                # report of the row's input.
+                finish_reason = FinishReason.INPUT_COMPLETE
 
             if self.return_sampling_mask:
                 sampling_masks = model_runner_output.sampling_masks
@@ -3068,6 +3087,15 @@ class Scheduler(SchedulerInterface):
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
 
+            if (
+                self.input_driven
+                and not stopped
+                and self._settle_stream(request, outputs[request.client_index])
+            ):
+                stopped_running_reqs.add(request)
+                if not request.is_finished():
+                    continuing_reqs.append(request)
+
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
         if stopped_running_reqs:
@@ -3094,6 +3122,27 @@ class Scheduler(SchedulerInterface):
         if failed_req_ids:
             # finish_requests ignores an id the scheduler no longer holds.
             error_req_ids.update(failed_req_ids)
+        if row_bound_exceeded_req_ids:
+            # @spec PSTATE-FAIL-013 PSTATE-FAIL-014: an id in both sets ends
+            # once, as an overflow.
+            for req_id in row_bound_exceeded_req_ids:
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    continue
+                logger.warning(
+                    "Request %s: a row returned more than "
+                    "persistent_state_max_row_output_tokens=%d tokens.",
+                    req_id,
+                    self.row_bound,
+                )
+                request_errors[req_id] = RequestError(
+                    code="row_bound_exceeded",
+                    message="The row returned more tokens than "
+                    f"persistent_state_max_row_output_tokens ({self.row_bound})",
+                    retryable=False,
+                )
+            error_req_ids.update(row_bound_exceeded_req_ids)
+
         if error_req_ids:
             error_reqs = self.finish_requests(
                 error_req_ids, RequestStatus.FINISHED_ERROR
@@ -3372,6 +3421,65 @@ class Scheduler(SchedulerInterface):
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
         return False
+
+    @staticmethod
+    def _stop_row(request: Request, token_ids: list[int]) -> tuple[list[int], bool]:
+        """Test the tokens of a row of an input-driven model, in order, for a
+        stop; at the first, finish the request and drop the tokens after it.
+
+        Returns:
+            The tokens to publish and whether the row stopped.
+
+        """
+        # @spec PSTATE-END-008
+        params = request.sampling_params
+        assert params is not None
+        for i, token_id in enumerate(token_ids):
+            if token_id == params.eos_token_id:
+                request.status = RequestStatus.FINISHED_STOPPED
+            elif token_id in params.stop_token_ids_set:
+                request.status = RequestStatus.FINISHED_STOPPED
+                request.stop_reason = token_id
+            else:
+                continue
+            return token_ids[: i + 1], True
+        return token_ids, False
+
+    def _settle_stream(self, stream: Request, outputs: list[EngineCoreOutput]) -> bool:
+        """After the last row in flight of an input-driven stream that holds no
+        input, finish it at its end entry, publishing its terminal output to
+        `outputs`, or make it idle.
+
+        Returns:
+            Whether the stream left `running`; the caller enqueues an idle one.
+
+        """
+        if stream.num_in_flight_tokens > 0 or self._holds_input(stream):
+            return False
+        if stream.streaming_queue:
+            # @spec PSTATE-END-004 PSTATE-END-007 PSTATE-PAGE-004
+            end = stream.streaming_queue[0]
+            assert isinstance(end, StreamEnd)
+            stream.status = end.status
+            kv_transfer_params, ec_transfer_params = self._free_request(stream)
+            outputs.append(
+                EngineCoreOutput(
+                    request_id=stream.request_id,
+                    new_token_ids=[],
+                    finish_reason=stream.get_finished_reason(),
+                    events=stream.take_events(),
+                    kv_transfer_params=kv_transfer_params,
+                    ec_transfer_params=ec_transfer_params,
+                    trace_headers=stream.trace_headers,
+                    error=end.error,
+                    terminal=True,
+                )
+            )
+            return True
+        # @spec PSTATE-ADMIT-027 PSTATE-ADMIT-030
+        stream.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        self.num_waiting_for_streaming_input += 1
+        return True
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -4152,11 +4260,17 @@ class Scheduler(SchedulerInterface):
         if self._pause_state == PauseState.PAUSED_ALL:
             return 0
         num_running, num_waiting = self.get_request_counts()
+        num_awaiting = self.num_waiting_for_streaming_input
         if self._pause_state == PauseState.PAUSED_NEW:
             # Requests holding KV blocks still drain; queued ones stay queued.
             num_waiting = len(self.kv_holding_waiting)
-        num_waiting -= self.num_waiting_for_streaming_input
-        return num_waiting + num_running
+            # @spec PSTATE-ADMIT-024: an admitted stream without input holds
+            # no KV blocks, so this queue does not hold it.
+            num_awaiting = sum(
+                r.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                for r in self.kv_holding_waiting
+            )
+        return num_waiting - num_awaiting + num_running
 
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
