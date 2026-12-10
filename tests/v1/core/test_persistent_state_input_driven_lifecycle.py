@@ -462,6 +462,38 @@ def test_close_reaching_a_stream_without_work_finishes_it_at_once(
     assert free_blocks(scheduler) == free_before
 
 
+# @spec PSTATE-INPUT-003 PSTATE-END-004
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_close_arriving_while_the_last_row_is_in_flight_ends_the_stream_behind_it(
+    monkeypatch, async_scheduling
+):
+    """The stream holds no input and no queued entry when the close arrives, so
+    no later step schedules it; the close is reached at `add_request` and the
+    stream ends when core collects the row."""
+    scheduler = make_scheduler(
+        monkeypatch, facts=INPUT_DRIVEN_FACTS, async_scheduling=async_scheduling
+    )
+    free_before = free_blocks(scheduler)
+    request = open_input_driven(scheduler, "s", 4)
+    output = scheduler.schedule()
+    assert request.num_in_flight_tokens == 4
+    assert request.num_computed_tokens == request.num_tokens
+
+    scheduler.add_request(close("s"))
+
+    assert request.status == RequestStatus.RUNNING
+    assert "s" not in scheduler.schedule().num_scheduled_tokens
+    outputs = collect(scheduler, output, {"s": [11]})
+    assert [(o.finish_reason, o.terminal) for o in outputs_for(outputs, "s")] == [
+        (INPUT_COMPLETE, False),
+        (FinishReason.STOP, True),
+    ]
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert "s" not in scheduler.requests
+    assert num_rows(scheduler) == 0
+    assert free_blocks(scheduler) == free_before
+
+
 # @spec PSTATE-END-007 PSTATE-END-006 PSTATE-END-004 PSTATE-TURN-003
 def test_n_inputs_and_a_close_give_n_reports_and_one_terminal_output(monkeypatch):
     scheduler = make_scheduler(monkeypatch, facts=INPUT_DRIVEN_FACTS)

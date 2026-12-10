@@ -2885,7 +2885,10 @@ class Scheduler(SchedulerInterface):
                     )
 
             # Frees inputs held back by pending output placeholders.
-            if request.has_encoder_inputs:
+            if (
+                request.has_encoder_inputs
+                and not self._encoder_inputs_freed_at_schedule()
+            ):
                 self._free_encoder_inputs(request)
 
             stopped = False
@@ -3473,6 +3476,7 @@ class Scheduler(SchedulerInterface):
                     trace_headers=stream.trace_headers,
                     error=end.error,
                     terminal=True,
+                    mm_cache_miss_hashes=end.mm_cache_miss_hashes,
                 )
             )
             return True
@@ -3583,6 +3587,15 @@ class Scheduler(SchedulerInterface):
             for i, feature in enumerate(mm_features)
             if feature.data is not None and "address" not in feature.data
         }
+
+    def _encoder_inputs_freed_at_schedule(self) -> bool:
+        """Whether the model is an input-driven encoder-decoder model. The step
+        that schedules one of its requests' inputs, which runs whole, takes the
+        input's encoder-cache slots and `_update_after_schedule` releases them,
+        so a request holds none outside `schedule`. The encoder-decoder manager
+        does not record what it released, so no later free may run."""
+        # @spec PSTATE-INPUT-003 PSTATE-HIST-012
+        return self.input_driven and self.is_encoder_decoder
 
     def _free_encoder_inputs(self, request: Request) -> None:
         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
@@ -3892,6 +3905,7 @@ class Scheduler(SchedulerInterface):
         request_id: str,
         status: RequestStatus,
         error: RequestError | None = None,
+        mm_cache_miss_hashes: list[str] | None = None,
     ) -> None:
         """End the held input-driven stream `request_id` with an input that the
         engine core's ADD guards or preprocessing rejected, as check (2) of
@@ -3900,7 +3914,7 @@ class Scheduler(SchedulerInterface):
         # @spec PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
         stream = self.requests.get(request_id)
         if stream is not None and stream.resumable and self._end_entry(stream) is None:
-            self._queue_end(stream, StreamEnd(status, error))
+            self._queue_end(stream, StreamEnd(status, error, mm_cache_miss_hashes))
 
     def _queue_end(self, stream: Request, end: StreamEnd) -> None:
         """Make `end` the end entry of an input-driven stream, or end the
@@ -4159,7 +4173,8 @@ class Scheduler(SchedulerInterface):
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
             connector_delay_free_blocks |= ec_delay_free
 
-        self.encoder_cache_manager.free(request)
+        if not self._encoder_inputs_freed_at_schedule():
+            self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self.deferred_inputs.pop(request, None)
         request_id = request.request_id

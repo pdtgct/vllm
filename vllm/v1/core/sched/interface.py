@@ -184,6 +184,7 @@ class SchedulerInterface(ABC):
         request_id: str,
         status: "RequestStatus",
         error: "RequestError | None" = None,
+        mm_cache_miss_hashes: list[str] | None = None,
     ) -> None:
         """End a held input-driven stream with an input that the engine core
         rejected: behind its accepted inputs, or at once into

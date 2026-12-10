@@ -2270,7 +2270,7 @@ class EngineCoreProc(EngineCore):
         if not self._input_driven:
             self._end_held_stream(request_id, status, error, mm_cache_miss_hashes)
             return
-        self.scheduler.queue_stream_end(request_id, status, error)
+        self.scheduler.queue_stream_end(request_id, status, error, mm_cache_miss_hashes)
         self._publish_ended_state_streams(mm_cache_miss_hashes)
 
     def _publish_ended_state_streams(

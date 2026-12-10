@@ -64,10 +64,12 @@ class StreamingUpdate:
 @dataclass(slots=True)
 class StreamEnd:
     """The end entry of an input-driven stream: its close, or the input that
-    ends it, with the status and error the stream finishes with."""
+    ends it, with the status and error the stream finishes with and, for a
+    multimodal cache miss, the missed hashes its terminal output carries."""
 
     status: "RequestStatus"
     error: "RequestError | None" = None
+    mm_cache_miss_hashes: list[str] | None = None
 
 
 class Request:

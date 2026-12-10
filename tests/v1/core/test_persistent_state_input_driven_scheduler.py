@@ -91,6 +91,21 @@ def with_images(
     )
 
 
+def with_audio(req_id: str, identifier: str, num_embeds: int, **kwargs) -> Request:
+    """`stream_input` of four tokens for an encoder-decoder model whose one audio
+    item, at position 0, takes `num_embeds` encoder-cache slots."""
+    request = stream_input(
+        req_id,
+        4,
+        mm_hashes_list=[[identifier]],
+        mm_positions=[[PlaceholderRange(offset=0, length=num_embeds)]],
+        **kwargs,
+    )
+    for feature in request.mm_features:
+        feature.modality = "audio"
+    return request
+
+
 def with_params(request: Request, **fields) -> Request:
     """`request` with `DELTA` sampling parameters that set `fields`, processed
     as `create_requests` processes them."""
@@ -1004,6 +1019,67 @@ def test_delivery_replaces_the_pending_encoder_inputs(monkeypatch):
     without_image, _ = rows_step(scheduler)
     assert without_image.num_scheduled_tokens == {"s": 5}
     assert "s" not in without_image.encoder_input_updates
+
+
+# @spec PSTATE-INPUT-003 PSTATE-INPUT-004 PSTATE-HIST-012 PSTATE-INPUT-027
+@pytest.mark.parametrize("plain", [False, True], ids=["stream", "plain_request"])
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_encoder_decoder_input_releases_only_its_own_cache_slots(
+    monkeypatch, async_scheduling, plain
+):
+    """Each input of the stream, or the plain request's one input, holds one
+    audio item of its own size. The step that schedules an input takes its
+    item's encoder-cache slots and releases them, and no other input's, so the
+    whole cache is free after every schedule, every collected row and the
+    request's end."""
+    scheduler = encoder_decoder(monkeypatch, async_scheduling=async_scheduling)
+    manager = scheduler.encoder_cache_manager
+    req_id = "p" if plain else "s"
+    sizes = [300] if plain else [100, 200, 300]
+    if plain:
+        scheduler.add_request(with_audio("p", "audio-300", 300, resumable=False))
+    else:
+        open_input_driven(
+            scheduler,
+            "s",
+            *(with_audio("s", f"audio-{n}", n, continuation=True) for n in sizes),
+            close("s"),
+        )
+    taken: list[int] = []
+    allocate = manager.allocate
+
+    def recording_allocate(request, input_id):
+        taken.append(request.get_num_encoder_embeds(input_id))
+        allocate(request, input_id)
+
+    monkeypatch.setattr(manager, "allocate", recording_allocate)
+    free_slots: list[int] = []
+
+    def schedule():
+        output = scheduler.schedule()
+        free_slots.append(manager.num_free_slots)
+        return output
+
+    def collect(output):
+        scheduler.update_from_output(
+            output, rows_runner_output(output, {req_id: [TOKEN]})
+        )
+        free_slots.append(manager.num_free_slots)
+
+    if async_scheduling:
+        outputs = [schedule() for _ in sizes]
+        for output in outputs:
+            collect(output)
+    else:
+        outputs = []
+        for _ in sizes:
+            outputs.append(schedule())
+            collect(outputs[-1])
+
+    assert [o.scheduled_encoder_inputs for o in outputs] == [{req_id: [0]}] * len(sizes)
+    assert taken == sizes
+    assert req_id not in scheduler.requests
+    assert free_slots == [manager.cache_size] * (2 * len(sizes))
 
 
 # Positions
