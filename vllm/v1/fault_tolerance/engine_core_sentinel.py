@@ -157,14 +157,15 @@ class EngineCoreSentinel:
             while scheduler.running:
                 request = scheduler.running.pop()
                 scheduler._preempt_request(request, timestamp)
-            # Clear abandoned outputs: already-preempted requests also wait
-            # for stale outputs that recovery discards.
-            for request in scheduler.requests.values():
-                request.num_in_flight_tokens = 0
-                request.num_stale_output_tokens = 0
         else:
             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
             engine._send_abort_outputs(aborted)
+        # Clear abandoned outputs: already-preempted requests, and finished
+        # requests whose blocks a connector still holds, also wait for stale
+        # outputs that recovery discards.
+        for request in scheduler.requests.values():
+            request.num_in_flight_tokens = 0
+            request.num_stale_output_tokens = 0
         # Recovery discards the outputs in flight, freed requests' included.
         scheduler.freed_in_flight_tokens.clear()
 

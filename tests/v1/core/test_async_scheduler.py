@@ -8,7 +8,7 @@ import pytest
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar
 from vllm.v1.utils import ConstantList
@@ -144,9 +144,21 @@ def test_abort():
         assert req.num_output_tokens == abort_order_copy.index(i)
 
 
+def _with_mrope_position_delta(
+    model_runner_output: ModelRunnerOutput, req_id: str, delta: int
+) -> ModelRunnerOutput:
+    """`model_runner_output` with the M-RoPE delta a KV producer reports for
+    `req_id`, added in its step."""
+    model_runner_output.kv_connector_output = KVConnectorOutput(
+        mrope_position_deltas={req_id: delta}
+    )
+    return model_runner_output
+
+
 def test_aborted_request_output_skips_a_request_reusing_its_id():
     """The steps still in flight when a request is aborted belong to it: a
-    later request with the same id receives none of their output."""
+    later request with the same id receives none of their output, nor the
+    M-RoPE delta reported with the first of them."""
     scheduler = create_scheduler(async_scheduling=True)
     (old,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
     scheduler.add_request(old)
@@ -157,14 +169,22 @@ def test_aborted_request_output_skips_a_request_reusing_its_id():
     (new,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
     scheduler.add_request(new)
     sched_output = scheduler.schedule()
-    for output in in_flight:
-        scheduler.update_from_output(output, _make_model_runner_output(output))
+    first, second = in_flight
+    scheduler.update_from_output(
+        first, _with_mrope_position_delta(_make_model_runner_output(first), "r", 5)
+    )
+    scheduler.update_from_output(second, _make_model_runner_output(second))
 
     assert new.num_output_tokens == 0
     assert new.num_in_flight_tokens == sched_output.num_scheduled_tokens["r"]
-    scheduler.update_from_output(sched_output, _make_model_runner_output(sched_output))
+    assert new.mrope_position_delta is None
+    scheduler.update_from_output(
+        sched_output,
+        _with_mrope_position_delta(_make_model_runner_output(sched_output), "r", 3),
+    )
     assert new.num_output_tokens == 1
     assert new.num_in_flight_tokens == 0
+    assert new.mrope_position_delta == 3
 
 
 def test_connector_metadata_precedes_async_placeholder_advance(monkeypatch):

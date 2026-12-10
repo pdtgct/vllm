@@ -2771,8 +2771,8 @@ class Scheduler(SchedulerInterface):
         failed_req_ids = model_runner_output.failed_req_ids
         row_bound_exceeded_req_ids = model_runner_output.row_bound_exceeded_req_ids
         # @spec PSTATE-PAGE-008 PSTATE-END-009 PSTATE-END-010 PSTATE-FAIL-015:
-        # skip each row that ran for a freed request, so that neither its tokens
-        # nor its failure reach a later request with the same id.
+        # skip each row that ran for a freed request, so that none of its tokens,
+        # failure or M-RoPE delta reaches a later request with the same id.
         freed_row_req_ids = (
             self._take_freed_rows(num_scheduled_tokens)
             if self.freed_in_flight_tokens
@@ -2804,6 +2804,8 @@ class Scheduler(SchedulerInterface):
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
             for req_id, delta in kv_connector_output.mrope_position_deltas.items():
+                if freed_row_req_ids and req_id in freed_row_req_ids:
+                    continue
                 if (request := self.requests.get(req_id)) is not None:
                     request.mrope_position_delta = delta
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
