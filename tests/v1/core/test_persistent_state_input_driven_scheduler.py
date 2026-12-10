@@ -602,6 +602,38 @@ def test_held_input_that_does_not_fit_is_deferred_whole(monkeypatch):
     assert schedules(scheduler, 1) == [{"b": 7}]
 
 
+STEP_CONTAINERS = (
+    "new_reqs",
+    "running_reqs",
+    "req_to_new_blocks",
+    "num_scheduled_tokens",
+    "scheduled_encoder_inputs",
+    "found_short",
+    "serviced",
+    "running_not_reached",
+)
+"""The fields of the scheduler's `InputStep` that hold a step's requests."""
+
+
+# @spec PSTATE-HIST-012
+def test_step_record_holds_no_request_once_schedule_returns(monkeypatch):
+    """`a`'s input runs and `b`'s is found short in the first step, and the
+    deferred queue's service runs `b`'s in the second. Once each `schedule`
+    returns, the scheduler's step record holds none of that step's requests,
+    block lists or counts, so it keeps no ended stream alive while the engine
+    is idle."""
+    scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
+    idle_streams(scheduler, "a", "b")
+    send(scheduler, "a", 10)
+    send(scheduler, "b", [1] * 7)
+
+    for scheduled in ({"a": 10}, {"b": 7}):
+        output, _ = rows_step(scheduler)
+        assert output.num_scheduled_tokens == scheduled
+        step = scheduler._input_step
+        assert [name for name in STEP_CONTAINERS if getattr(step, name)] == []
+
+
 # @spec PSTATE-INPUT-008 PSTATE-INPUT-009
 def test_held_input_beyond_the_remaining_input_budget_is_deferred_whole(
     monkeypatch,

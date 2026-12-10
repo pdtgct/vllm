@@ -35,7 +35,12 @@ from tests.v1.core.persistent_state_history import (
 )
 from tests.v1.core.test_persistent_state_scheduler import ROW_BOUND
 from vllm.exceptions import VLLMValidationError
-from vllm.outputs import STREAM_FINISHED, RequestError
+from vllm.outputs import (
+    STREAM_FINISHED,
+    CompletionOutput,
+    RequestError,
+    RequestOutput,
+)
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
@@ -1197,3 +1202,25 @@ def test_error_drops_a_turn_streams_undelivered_turns():
 
     with pytest.raises(VLLMValidationError, match=_END_ERROR.message):
         queue.get_nowait()
+
+
+# @spec PSTATE-END-013
+@pytest.mark.parametrize("closed", [True, False], ids=["close_end", "no_completion"])
+def test_input_error_takes_the_place_only_of_the_close_end(closed):
+    """The close's terminal output, a stop with no tokens, becomes the input
+    task's error; a finished output that carries no completion is no close's
+    end and reaches the consumer as it is."""
+    queue = StreamingInputOutputCollector(
+        RequestOutputKind.DELTA, "s", **_mode("input_driven")
+    )
+    queue.fail_at_close(RuntimeError("source failed"))
+    stop = CompletionOutput(0, "", [], None, None, finish_reason="stop")
+    end = RequestOutput("s", None, [1], None, [stop] if closed else [], True)
+
+    queue.put(end)
+
+    if closed:
+        with pytest.raises(RuntimeError, match="source failed"):
+            queue.get_nowait()
+    else:
+        assert queue.get_nowait() is end

@@ -8,11 +8,13 @@ processor and `LLM`.
 The engine-core tests run a bare `EngineCoreProc` over a real scheduler of a
 model that declares the input-driven mode, and step the scheduler directly;
 the input processor is the input-driven stub's own, and `LLM` runs the stub
-on CUDA. The turn-mode rules are in `test_persistent_state_engine.py`.
+on CUDA, or on any platform over a stand-in engine-core client that runs no
+model. The turn-mode rules are in `test_persistent_state_engine.py`.
 """
 
 import gc
 import os
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -69,10 +71,16 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache.base import MultiModalCacheMissError
+from vllm.outputs import RequestError
 from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
+from vllm.v1.engine import (
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    EngineCoreRequest,
+    FinishReason,
+)
 from vllm.v1.engine.core import EngineCore, EngineCoreProc, EngineShutdownState
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.core_client import EngineCoreClient, InprocClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
 from vllm.v1.request import Request
@@ -894,27 +902,171 @@ def test_llm_generate_refuses_a_field_under_every_client(
 @create_new_process_for_each_test("spawn")
 @pytest.mark.parametrize("multiprocessing", [True, False])
 def test_llm_raises_core_refusal_and_drops_the_rest_of_the_call(multiprocessing):
-    """A request built without `process_inputs` reaches core, which refuses it
-    at its ADD: the engine-core process publishes the refusal, which
-    `LLMEngine.step` raises, and `InprocClient` raises it at the add. Either
-    way the call's other request is dropped and the next call runs."""
+    """Requests built without `process_inputs` reach core, which refuses them
+    at their ADDs: the engine-core process publishes each refusal as its own
+    message, and `LLMEngine.step` raises the first, while `InprocClient`
+    raises at the first add. Either way the call's other requests, the second
+    refused request and a request with `n=2` with its parent, are dropped,
+    and the next call runs, ignoring the second refusal."""
     with _stub_llm(multiprocessing) as llm:
         engine = llm.llm_engine
-        refused = _core_request("refused", [1, 2])
-        refused.sampling_params = SamplingParams(
-            max_tokens=2, logprobs=0, output_kind=RequestOutputKind.FINAL_ONLY
-        )
 
         with pytest.raises(VLLMValidationError) as raised:
-            # Core publishes the refusal at the ADD, before the step that runs
-            # the request queued behind it.
-            engine.add_request(refused.request_id, refused, refused.sampling_params)
-            llm.enqueue([TokensPrompt(prompt_token_ids=[3, 4])], SamplingParams())
+            # Core publishes each refusal at its ADD, before the step that
+            # runs the request queued behind them.
+            for request_id in ("refused", "also_refused"):
+                refused = _core_request(request_id, [1, 2])
+                refused.sampling_params = SamplingParams(
+                    max_tokens=2, logprobs=0, output_kind=RequestOutputKind.FINAL_ONLY
+                )
+                engine.add_request(refused.request_id, refused, refused.sampling_params)
+            llm.enqueue([TokensPrompt(prompt_token_ids=[3, 4])], SamplingParams(n=2))
             llm.wait_for_completion()
 
         _assert_names_the_field(str(raised.value), "logprobs")
         assert not engine.has_unfinished_requests()
+        assert not engine.output_processor.request_states
+        assert not engine.output_processor.parent_requests
         assert _generates(llm)
+
+
+STEP_BUDGET = 8
+"""The token budget of one step of `_ProcessClient`'s engine core."""
+
+
+class _ProcessClient:
+    """An engine-core client that delivers core's outputs as the engine-core
+    process does: core refuses at its ADD a prompt longer than `STEP_BUDGET`
+    tokens (PSTATE-INPUT-028) and publishes each refusal as its own message,
+    and each other request finishes at the next step with `max_tokens`
+    tokens."""
+
+    def __init__(self) -> None:
+        self.published: deque[EngineCoreOutputs] = deque()
+        self.running: dict[str, int] = {}
+
+    def get_supported_tasks(self) -> tuple[str, ...]:
+        return ("generate",)
+
+    def reset_mm_cache(self) -> None:
+        pass
+
+    def dp_engines_running(self) -> bool:
+        return False
+
+    def shutdown(self) -> None:
+        pass
+
+    def add_request(self, request: EngineCoreRequest) -> None:
+        assert request.prompt_token_ids is not None
+        assert request.sampling_params is not None
+        num_tokens = len(request.prompt_token_ids)
+        if num_tokens <= STEP_BUDGET:
+            self.running[request.request_id] = request.sampling_params.max_tokens
+            return
+        error = RequestError(
+            code="validation_error",
+            message=f"The input's {num_tokens} tokens exceed the token budget "
+            f"of one step ({STEP_BUDGET})",
+        )
+        self.published.append(
+            EngineCoreOutputs(
+                outputs=[
+                    EngineCoreOutput(
+                        request.request_id,
+                        [],
+                        finish_reason=FinishReason.ERROR,
+                        error=error,
+                    )
+                ],
+                finished_requests={request.request_id},
+            )
+        )
+
+    def get_output(self) -> EngineCoreOutputs:
+        if self.published:
+            return self.published.popleft()
+        outputs = [
+            EngineCoreOutput(
+                request_id, [TOKEN] * max_tokens, finish_reason=FinishReason.LENGTH
+            )
+            for request_id, max_tokens in self.running.items()
+        ]
+        self.running.clear()
+        return EngineCoreOutputs(outputs=outputs)
+
+    def abort_requests(self, request_ids: list[str]) -> None:
+        for request_id in request_ids:
+            self.running.pop(request_id, None)
+
+
+def _llm_over_process_client(monkeypatch: pytest.MonkeyPatch) -> LLM:
+    """An `LLM` of the input-driven stub over a `_ProcessClient`; it runs on
+    any platform because the client runs no model."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    client = _ProcessClient()
+    monkeypatch.setattr(
+        EngineCoreClient, "make_client", staticmethod(lambda **kwargs: client)
+    )
+    load_stub_models()
+    return LLM(**_engine_kwargs(INPUT_DRIVEN_ARCH))
+
+
+UNFIT_PROMPT = TokensPrompt(prompt_token_ids=[1] * (STEP_BUDGET + 1))
+
+
+# @spec PSTATE-ADMIT-032
+@pytest.mark.parametrize(
+    "later_refusal",
+    [
+        pytest.param(
+            (UNFIT_PROMPT, SamplingParams(max_tokens=2)), id="core_refuses_it_too"
+        ),
+        pytest.param(
+            (
+                TokensPrompt(prompt_token_ids=[1, 2]),
+                SamplingParams(max_tokens=2, logprobs=0),
+            ),
+            id="process_inputs_refuses_it",
+        ),
+    ],
+)
+def test_next_call_ignores_a_refusal_of_a_request_the_call_dropped(
+    monkeypatch, later_refusal
+):
+    """Core refuses the call's first prompt at its ADD. The call's later
+    prompt is refused too: by core, which publishes that refusal behind the
+    first, after the call has raised the first and dropped the request; or
+    by `process_inputs`, which raises at the add, before any step. Either
+    way the next call does not raise the refusal of the request the failed
+    call dropped, and completes."""
+    llm = _llm_over_process_client(monkeypatch)
+    prompt, params = later_refusal
+
+    with pytest.raises(VLLMValidationError):
+        llm.generate([UNFIT_PROMPT, prompt], [SamplingParams(max_tokens=2), params])
+
+    assert not llm.llm_engine.has_unfinished_requests()
+    assert _generates(llm)
+
+
+# @spec PSTATE-ADMIT-032 PSTATE-DECL-026
+def test_failed_call_drops_the_parent_of_a_request_with_n_above_one(monkeypatch):
+    """The call's prompt with `n=2` is pending when core's refusal of the
+    other prompt fails the call, which drops the prompt's two child requests
+    and its parent."""
+    llm = _llm_over_process_client(monkeypatch)
+    output_processor = llm.llm_engine.output_processor
+
+    with pytest.raises(VLLMValidationError):
+        llm.generate(
+            [UNFIT_PROMPT, TokensPrompt(prompt_token_ids=[1, 2])],
+            [SamplingParams(max_tokens=2), SamplingParams(max_tokens=2, n=2)],
+        )
+
+    assert not output_processor.request_states
+    assert not output_processor.parent_requests
+    assert _generates(llm)
 
 
 # @spec PSTATE-DECL-026 PSTATE-ADMIT-031

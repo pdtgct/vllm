@@ -3280,11 +3280,14 @@ def test_ordinary_model_streams_open_without_admission_at_capacity(monkeypatch):
 def test_in_process_client_refuses_state_streams_only(state):
     client = object.__new__(InprocClient)
     preprocessed: list[str] = []
+
+    def preprocess_add_request(request):
+        preprocessed.append(request.request_id)
+        return request, 0
+
     client.engine_core = SimpleNamespace(
         scheduler=SimpleNamespace(has_unrecomputable_state=state),
-        preprocess_add_request=lambda request: (
-            preprocessed.append(request.request_id) or (request, 0)
-        ),
+        preprocess_add_request=preprocess_add_request,
         add_request=lambda request, wave: None,
     )
 

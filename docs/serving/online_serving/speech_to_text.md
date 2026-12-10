@@ -263,4 +263,4 @@ Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono chan
 
 ## Models with Input-Driven Streams
 
-For a model that declares the input-driven persistent-state stream mode, the Transcriptions and Translations APIs send each file as one stream of its audio chunks, and an error ends the transcription without a partial transcript. [Speech-to-text routes](../../features/input_driven_streams.md#speech-to-text-routes) describes the responses and errors of these APIs and of the Realtime API for such a model.
+For a model that declares the input-driven persistent-state stream mode, the Transcriptions and Translations APIs send each file as one stream of its audio chunks, and an error ends the transcription: a response without `stream` carries no transcript, and a streaming response keeps the chunks it has already sent and then sends an error frame. [Speech-to-text routes](../../features/input_driven_streams.md#speech-to-text-routes) describes the responses and errors of these APIs and of the Realtime API for such a model.

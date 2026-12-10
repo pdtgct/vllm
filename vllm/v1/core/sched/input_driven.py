@@ -104,6 +104,19 @@ class InputStep:
         self.serviced.clear()
         self.running_not_reached.clear()
 
+    def end(self) -> None:
+        """Drop the step's requests once `Scheduler.schedule` no longer needs
+        the step, so that the scheduler keeps no request alive between steps;
+        the containers passed to `begin` stay with `Scheduler.schedule`."""
+        self.new_reqs = []
+        self.running_reqs = []
+        self.req_to_new_blocks = {}
+        self.num_scheduled_tokens = {}
+        self.scheduled_encoder_inputs = {}
+        self.found_short.clear()
+        self.serviced.clear()
+        self.running_not_reached.clear()
+
 
 class InputDrivenSchedulerMixin:
     """The `Scheduler` methods of the input-driven stream mode: the arrival
@@ -590,7 +603,7 @@ class InputDrivenSchedulerMixin:
         self, step: InputStep, waiting_stopped_on_budget: bool
     ) -> None:
         """Add the inputs `step` left unscheduled for a budget to the deferred
-        queue, in arrival order, before promotion runs.
+        queue, in arrival order, before promotion runs, and end `step`.
 
         Args:
             step: The step `Scheduler.schedule` built.
@@ -618,6 +631,7 @@ class InputDrivenSchedulerMixin:
             for r in found_short
             if r not in step.serviced and r.request_id not in step.num_scheduled_tokens
         )
+        step.end()
 
     def _encoder_inputs_freed_at_schedule(self) -> bool:
         """Whether the model is an input-driven encoder-decoder model. The step

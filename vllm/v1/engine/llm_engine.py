@@ -24,7 +24,7 @@ from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
-from vllm.outputs import PoolingRequestOutput, RequestOutput
+from vllm.outputs import PoolingRequestOutput, RequestError, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import extract_prompt_components
@@ -33,7 +33,7 @@ from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
-from vllm.v1.engine import EngineCoreRequest, PauseMode
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
@@ -355,6 +355,8 @@ class LLMEngine:
 
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
+            # Before processing, which drops a request that core refused.
+            refusal = self._held_request_refusal(outputs.outputs)
             iteration_stats = (
                 IterationStats() if self.log_stats and outputs.outputs else None
             )
@@ -391,14 +393,30 @@ class LLMEngine:
                     self.do_log_stats_with_interval()
 
         # 5) Raise core's refusal of a plain request at its ADD.
-        if self.persistent_state_stream_mode == "input_driven":
-            # @spec PSTATE-ADMIT-032
-            for engine_core_output in outputs.outputs:
-                error = engine_core_output.error
-                if error is not None and error.code == "validation_error":
-                    raise error.to_exception()
+        if refusal is not None:
+            raise refusal.to_exception()
 
         return processed_outputs.request_outputs
+
+    def _held_request_refusal(
+        self, outputs: list[EngineCoreOutput]
+    ) -> RequestError | None:
+        """Core's refusal, at its ADD, of a plain request of an input-driven
+        model that the output processor holds, or None. A refusal of a request
+        that an earlier call dropped is not this call's and is ignored."""
+        if self.persistent_state_stream_mode != "input_driven":
+            return None
+        # @spec PSTATE-ADMIT-032
+        held = self.output_processor.request_states
+        for output in outputs:
+            error = output.error
+            if (
+                error is not None
+                and error.code == "validation_error"
+                and output.request_id in held
+            ):
+                return error
+        return None
 
     def start_profile(
         self,

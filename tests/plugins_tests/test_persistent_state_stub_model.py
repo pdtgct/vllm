@@ -592,7 +592,7 @@ def test_engine_is_ready_after_the_model_state_is_prepared_and_captured():
         assert events.index(("capture", False)) < ready
         adds = [i for i, event in enumerate(events) if event[0] == "add"]
         assert all(i > events.index(("prepare_execution_memory",)) for i in adds)
-        assert llm.llm_engine.engine_core.engine_core.is_inference_ready()
+        assert _engine_core(llm).is_inference_ready()
 
 
 # @spec PSTATE-PREP-006
@@ -798,7 +798,7 @@ class _CoreDriver:
                 self.overlaps.append(batch & in_flight)
             return output
 
-        self.scheduler.schedule = recording_schedule
+        self.scheduler.schedule = recording_schedule  # type: ignore[method-assign]
 
     def add(self, request: EngineCoreRequest) -> None:
         req, wave = self.core.preprocess_add_request(request)
@@ -1305,7 +1305,7 @@ def test_extensible_kv_cache_keeps_the_layout_of_a_block_zero_capture():
         assert block_ids == (0,) * runner.max_num_reqs
         assert num_pages == (capacity,) * len(components)
 
-        scheduler = llm.llm_engine.engine_core.engine_core.scheduler
+        scheduler = cast(Scheduler, _engine_core(llm).scheduler)
         assert scheduler.kv_cache_manager.block_pool.num_gpu_blocks <= capacity
         assigned = {
             block_id for entries in stub.PAGES.values() for block_id, _, _ in entries
@@ -1814,7 +1814,7 @@ def _chunked_run(
             steps.append(dict(output.num_scheduled_tokens))
             return output
 
-        scheduler.schedule = recording_schedule
+        scheduler.schedule = recording_schedule  # type: ignore[method-assign]
         stub.PAGES.clear()
         stub.PROMPTS.clear()
         prompts = [COMPANION, prompt] if companion else [prompt]

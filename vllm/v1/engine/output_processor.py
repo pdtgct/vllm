@@ -128,11 +128,12 @@ def _is_chunk_boundary(
 
 def _is_close_end(output: RequestOutput | PoolingRequestOutput | Exception) -> bool:
     """Whether the output is the terminal output that a persistent-state
-    stream's close produces: a stop with no tokens, which a stop row, holding
-    its stop token, is not."""
+    stream's close produces: completions, at least one, each a stop with no
+    tokens, which a stop row, holding its stop token, is not."""
     return (
         isinstance(output, RequestOutput)
         and output.finished
+        and bool(output.outputs)
         and all(
             completion.finish_reason == "stop" and not completion.token_ids
             for completion in output.outputs

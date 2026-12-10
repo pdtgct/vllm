@@ -612,10 +612,14 @@ class OfflineInferenceMixin:
                 step_outputs = self.llm_engine.step()
             except VLLMValidationError:
                 # @spec PSTATE-ADMIT-032: drop the call's other requests, as a
-                # failed add does, so that the next call does not collect them.
+                # failed add does, so that the next call does not collect them:
+                # each parent with its child requests, then every other request.
+                output_processor = self.llm_engine.output_processor
                 self.llm_engine.abort_request(
-                    list(self.llm_engine.output_processor.request_states),
-                    internal=True,
+                    list(output_processor.parent_requests), internal=True
+                )
+                self.llm_engine.abort_request(
+                    list(output_processor.request_states), internal=True
                 )
                 raise
             for output in step_outputs:

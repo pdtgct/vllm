@@ -62,16 +62,17 @@ A refusal raises `VLLMValidationError` with the message `<field> is not supporte
 
 A parameter refused in the arguments of `generate` raises before core admits the stream. If the engine is paused or already holds `max_num_active_seqs` active requests, `generate` raises `StreamAdmissionError`.
 
-After admission, three errors end the stream after the inputs sent before them: an input that `AsyncLLM` refuses, an input that core cannot apply, such as one too large for one step, and an exception that the input generator raises. Core applies the earlier inputs, `generate` yields their completion reports and then raises the error, unless a stop or a failed row ends the stream first. A failed row ends the stream after the completion reports of the inputs before it, and its input and every later input get none.
+After admission, four errors end the stream after the inputs sent before them: an input that `AsyncLLM` refuses; an input that core cannot apply, such as one too large for one step; an input whose multimodal items core's multimodal processor cache no longer holds, an error the client may retry; and an exception that the input generator raises. Core applies the earlier inputs, `generate` yields their completion reports and then raises the error, unless core ends the stream first at a stop, a failed row, an abort or an earlier input that ends the stream. A failed row ends the stream after the completion reports of the inputs before it, and its input and every later input get none. An input that core fails to preprocess ends the stream with a final output whose `finish_reason` is `"error"`; the speech-to-text routes answer it with status 500.
 
 | Cause | Code | `generate` raises | HTTP status |
 | ----- | ---- | ----------------- | ----------- |
 | A refused or changed parameter, or an input that does not fit one step | `validation_error` | `VLLMValidationError` | 400; `param` names a refused field |
 | Engine paused, or the active-request limit reached | `engine_paused`, `active_limit` | `StreamAdmissionError` | 503 |
+| An input's multimodal items are missing from core's multimodal processor cache | `multimodal_cache_miss` | `RetryableRequestError` | 503 |
 | The model reports a row failed | `model_failure` | `GenerationError` | 500 |
 | A row returns more than `persistent_state_max_row_output_tokens` tokens | `row_bound_exceeded` | `GenerationError` | 500 |
 
-`engine_paused` and `active_limit` are the reasons that `StreamAdmissionError.reason` carries; the other codes are `RequestError.code` values on the engine-core output. A `GenerationError` carries the message only. For `row_bound_exceeded` the message names `persistent_state_max_row_output_tokens` and its value, and core logs a warning that names the request. A cancelled consumer aborts the stream at once, and completion reports that it has not received are lost.
+`engine_paused` and `active_limit` are the reasons that `StreamAdmissionError.reason` carries; the other codes are `RequestError.code` values on the engine-core output. A `GenerationError`, `RetryableRequestError` included, carries the message only. For `row_bound_exceeded` the message names `persistent_state_max_row_output_tokens` and its value, and core logs a warning that names the request. A cancelled consumer aborts the stream at once, and completion reports that it has not received are lost.
 
 ## Requests without streaming input
 
@@ -81,9 +82,9 @@ A request of an input-driven model without streaming input, such as a prompt pas
 
 For an input-driven model, `/v1/audio/transcriptions` and `/v1/audio/translations` send each file as one stream. The route opens a stream, sends the prompt of each audio chunk as one input and ends the stream, so each chunk must fit one step. Without `stream`, the response text joins the outputs' text with no separator and post-processes it once. With `stream`, the route sends a chunk for each output with text and sets `finish_reason` only on the last chunk. When a request names no `language` and the model sets `supports_explicit_language_detection`, the route's detection request stays a request without streaming input.
 
-The routes answer status 400 to `use_beam_search` and to `response_format="verbose_json"`, which requests `logprobs`. A stream that ends in an error returns no transcript:
+The routes answer status 400 to `use_beam_search` and to `response_format="verbose_json"`, which requests `logprobs`. When a stream ends in an error:
 
-- Without `stream`, the route answers with the HTTP status from the [error table](#errors).
-- With `stream`, the route reads `generate` only after the response has started with HTTP 200. It sends, after the chunks already sent, one error frame whose `code` is the status from the table, then `data: [DONE]`, and no chunk with a `finish_reason`. An admission refusal arrives as an error frame with `code` 503, not as an HTTP 503.
+- Without `stream`, the route returns no transcript and answers with the HTTP status from the [error table](#errors).
+- With `stream`, the route reads `generate` only after the response has started with HTTP 200. The chunks already sent remain, and the route sends after them one error frame whose `code` is the status from the table, then `data: [DONE]`, and no chunk with a `finish_reason`. A refusal of the stream before admission arrives the same way, as an error frame and not as an HTTP status: `code` 400 for a refused parameter, such as custom logits processors loaded in the server or a LoRA adapter, and 503 when the engine is paused or holds `max_num_active_seqs` active requests.
 
 As for any model, `/v1/realtime` serves an input-driven model only if it implements `SupportsRealtime`. The route puts each output's token ids on the queue that the model's `buffer_realtime_audio` reads only when the model's `realtime_feeds_output_tokens` is true; an input-driven model sets it false. For every model, the route sends no `transcription.delta` for an output that carries no token and does not finish the request. When `generate` raises, the route sends one `error` event with code `processing_error` and no `transcription.done`. The route still passes the model's `realtime_max_tokens` as `max_tokens`, which core ignores in this mode.
