@@ -11,9 +11,13 @@ of an input-driven model, which send a whole file as one stream.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import gc
 import json
 from collections.abc import AsyncGenerator, Callable
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -506,6 +510,22 @@ class _InputDrivenEngine:
             refused input.
         refusal: Raised before the stream reads its first input, as an
             admission refusal is.
+        admission_gate: Awaited before the refusal and before the stream reads
+            its first input, as an admission that core has not answered yet
+            is; `admitting` is set while the stream waits on it.
+        first_failure: Raised after the stream reads its first input and
+            before its first output, as the exception of a row that fails or
+            of an input that core refuses after the admission is.
+        first_reason: The finish reason of the first input's report.
+        first_output_gate: Awaited after the stream reads its first input and
+            before its first output, as a first output that core has not sent
+            yet is.
+        end_unread: End the stream before it reads its first input.
+        unread_text: With `end_unread`, the text of one report the stream
+            sends before it ends.
+        teardown_gate: Awaited when the stream is cancelled, before it ends,
+            as an abort that takes time is; `tearing_down` is set while the
+            stream waits on it.
 
     """
 
@@ -517,15 +537,33 @@ class _InputDrivenEngine:
         terminal_text: str = "",
         failure: Exception | None = None,
         refusal: Exception | None = None,
+        admission_gate: asyncio.Event | None = None,
+        first_failure: Exception | None = None,
+        first_reason: str = "stop",
+        first_output_gate: asyncio.Event | None = None,
+        end_unread: bool = False,
+        unread_text: str | None = None,
+        teardown_gate: asyncio.Event | None = None,
     ) -> None:
         self.texts = texts
         self.terminal_reason = terminal_reason
         self.terminal_text = terminal_text
         self.failure = failure
         self.refusal = refusal
+        self.admission_gate = admission_gate
+        self.first_failure = first_failure
+        self.first_reason = first_reason
+        self.first_output_gate = first_output_gate
+        self.end_unread = end_unread
+        self.unread_text = unread_text
+        self.teardown_gate = teardown_gate
+        self.tearing_down = asyncio.Event()
+        self.admitting = asyncio.Event()
         self.calls: list[tuple[object, SamplingParams, str]] = []
         self.inputs: list[StreamingInput] = []
         self.ended = False
+        self.cancelled = False
+        self.closed = False
         self._num_plain = 0
 
     def generate(
@@ -541,15 +579,40 @@ class _InputDrivenEngine:
         self, inputs: AsyncGenerator[StreamingInput, None], params: SamplingParams
     ) -> AsyncGenerator[RequestOutput, None]:
         _refuse_logprobs(params)
-        if self.refusal is not None:
-            raise self.refusal
-        async for item in inputs:
-            self.inputs.append(item)
-            yield _request_output(self.texts[len(self.inputs) - 1], finished=False)
-        self.ended = True
-        if self.failure is not None:
-            raise self.failure
-        yield _request_output(self.terminal_text, self.terminal_reason)
+        try:
+            if self.admission_gate is not None:
+                self.admitting.set()
+                await self.admission_gate.wait()
+            if self.refusal is not None:
+                raise self.refusal
+            if self.end_unread:
+                if self.unread_text is not None:
+                    yield _request_output(self.unread_text, finished=False)
+                return
+            async for item in inputs:
+                self.inputs.append(item)
+                reason = "stop"
+                if len(self.inputs) == 1:
+                    if self.first_failure is not None:
+                        raise self.first_failure
+                    if self.first_output_gate is not None:
+                        await self.first_output_gate.wait()
+                    reason = self.first_reason
+                yield _request_output(
+                    self.texts[len(self.inputs) - 1], reason, finished=False
+                )
+            self.ended = True
+            if self.failure is not None:
+                raise self.failure
+            yield _request_output(self.terminal_text, self.terminal_reason)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            if self.teardown_gate is not None:
+                self.tearing_down.set()
+                await self.teardown_gate.wait()
+            raise
+        finally:
+            self.closed = True
 
     async def _plain(
         self, index: int, params: SamplingParams
@@ -574,6 +637,7 @@ def _input_driven_serving(
     engine_client.model_config.persistent_state_max_row_output_tokens = 3
     engine_client.errored = False
     engine_client.generate = engine.generate
+    engine_client.abort = AsyncMock()
 
     models = MagicMock(spec=OpenAIServingModels)
     models.lora_requests = {}
@@ -920,12 +984,29 @@ _STREAM_ERRORS: dict[str, tuple[Callable[[], dict], int, str | None, list[str]]]
         None,
         ["hello", " world"],
     ),
-    "admission_refused": (
-        lambda: {"refusal": StreamAdmissionError("active_limit")},
-        503,
+    "first_output_failure": (
+        lambda: {
+            "first_failure": RequestError(
+                code="model_failure",
+                message="model could not advance the request's state",
+            ).to_exception()
+        },
+        500,
         None,
         [],
     ),
+    "first_input_refused": (
+        lambda: {
+            "first_failure": VLLMValidationError(
+                "temperature is not supported for this model",
+                parameter="temperature",
+            )
+        },
+        400,
+        "temperature",
+        [],
+    ),
+    "first_output_error_finish": (lambda: {"first_reason": "error"}, 500, None, []),
 }
 
 
@@ -998,3 +1079,403 @@ def test_input_driven_stream_error_sends_one_error_frame_then_done(
     assert events[-1]["error"]["param"] == param
     assert _sse_delta_contents(response.text) == sent_texts
     assert _sse_finish_reasons(response.text) == [None] * len(sent_texts)
+
+
+# --- The route learns of a stream's admission before its response starts ----
+
+# How core refuses the file's stream before the stream reads its first input:
+# the `_InputDrivenEngine` refusal, its HTTP status and the `param` of the error.
+_REFUSALS: dict[str, tuple[Callable[[], Exception], int, str | None]] = {
+    "active_limit": (lambda: StreamAdmissionError("active_limit"), 503, None),
+    "engine_paused": (lambda: StreamAdmissionError("engine_paused"), 503, None),
+    "refused_field": (
+        lambda: VLLMValidationError(
+            "temperature is not supported for this model", parameter="temperature"
+        ),
+        400,
+        "temperature",
+    ),
+}
+
+
+def _tasks_left() -> set[asyncio.Task]:
+    return asyncio.all_tasks() - {asyncio.current_task()}
+
+
+@contextlib.contextmanager
+def _loop_errors():
+    """Collect what the running loop reports to its exception handler, such as
+    an exception that no one retrieved, in place of logging it."""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    errors: list[dict] = []
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        yield errors
+    finally:
+        loop.set_exception_handler(previous)
+
+
+async def _settle() -> None:
+    """Let pending callbacks run, then free what no one references, so that the
+    loop reports any exception that no one retrieved."""
+    await asyncio.sleep(0)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+class _IncrementalDiarizedParser:
+    """Returns a segment for each non-empty text, so that `diarized_json`
+    sends an event as each output arrives."""
+
+    def __init__(self, model_cls, model_config) -> None:
+        pass
+
+    def process_delta(self, text_delta: str, finished: bool):
+        if text_delta:
+            yield DiarizedTranscriptionSegment(
+                start=0.0, end=1.0, speaker="A", text=text_delta
+            )
+
+
+# @spec PSTATE-ADMIT-026 PSTATE-INPUT-030 PSTATE-INPUT-031
+@pytest.mark.parametrize(
+    ("serving_cls", "stream", "response_format"),
+    [
+        (OpenAIServingTranscription, "false", "json"),
+        (OpenAIServingTranscription, "true", "json"),
+        (OpenAIServingTranscription, "true", "diarized_json"),
+        (OpenAIServingTranslation, "false", "json"),
+        (OpenAIServingTranslation, "true", "json"),
+    ],
+)
+@pytest.mark.parametrize("case", list(_REFUSALS))
+def test_input_driven_refusal_answers_with_its_status_before_the_response(
+    serving_cls, stream, response_format, case, monkeypatch
+):
+    """The route waits for the stream's admission before its response starts,
+    with `stream` as well, so a refusal answers with its HTTP status and
+    error and no event."""
+    make_refusal, status, param = _REFUSALS[case]
+    engine = _InputDrivenEngine(["hello", " world"], refusal=make_refusal())
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = _post(serving, stream=stream, response_format=response_format)
+
+    assert response.status_code == status
+    body = response.json()
+    assert body["error"]["code"] == status
+    assert body["error"]["param"] == param
+    assert len(engine.calls) == 1
+
+
+# @spec PSTATE-INPUT-030
+@pytest.mark.parametrize("case", ["first_output_failure", "refused_input"])
+def test_input_driven_diarized_stream_error_after_admission_sends_an_error_event(
+    case, monkeypatch
+):
+    """With `stream`, `diarized_json` answers a failure after the admission,
+    before the first output or after the last report, with HTTP 200, the
+    events already sent, one error event with the exception's code and
+    `param`, then `[DONE]`, and no `transcript.text.done` event."""
+    monkeypatch.setattr(
+        _StubInputDrivenModel,
+        "get_streaming_diarized_parser_cls",
+        classmethod(lambda cls: _IncrementalDiarizedParser),
+    )
+    make_engine_kwargs, code, param, sent_texts = _STREAM_ERRORS[case]
+    engine = _InputDrivenEngine(["hello", " world"], **make_engine_kwargs())
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = _post(serving, stream="true", response_format="diarized_json")
+
+    assert response.status_code == 200
+    assert [line for line in response.text.splitlines() if line][-1] == ("data: [DONE]")
+    events = _sse_events(response.text)
+    segment_texts = [
+        event["text"]
+        for event in events
+        if event.get("type") == "transcript.text.segment"
+    ]
+    assert segment_texts == sent_texts
+    assert [("error" in event) for event in events].count(True) == 1
+    assert events[-1]["error"]["code"] == code
+    assert events[-1]["error"]["param"] == param
+    assert not any(event.get("type") == "transcript.text.done" for event in events)
+
+
+# @spec PSTATE-INPUT-031
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_stream_returns_once_admitted_before_its_first_output(
+    serving_cls, monkeypatch
+):
+    """With `stream`, the route returns its response once the stream reads its
+    first input, which `AsyncLLM` does only after core admits the stream,
+    without waiting for the first output; the response then sends the
+    outputs, and its end leaves no task behind."""
+    first_output_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"], first_output_gate=first_output_gate
+    )
+    serving = _input_driven_serving(serving_cls, engine)
+    chunk_prompts = _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = await asyncio.wait_for(
+        _create(serving, stream=True, response_format="json"), timeout=5
+    )
+
+    assert [item.prompt for item in engine.inputs] == chunk_prompts[:1]
+    first_output_gate.set()
+    sse = await asyncio.wait_for(_sse_body(response), timeout=5)
+    assert "".join(_sse_delta_contents(sse)) == "hello world"
+    assert engine.closed
+    assert _tasks_left() == set()
+
+
+# @spec PSTATE-INPUT-031
+@pytest.mark.parametrize("refusal", ["admission_refused", "first_read_cancelled"])
+@pytest.mark.asyncio
+async def test_input_driven_route_waits_for_a_refusal_that_arrives_later(
+    refusal, monkeypatch
+):
+    """The route waits while core has not answered the admission, then raises
+    the refusal, or the cancellation of the stream's first read, with no
+    exception left unretrieved and no task left."""
+    expected = (
+        StreamAdmissionError("active_limit")
+        if refusal == "admission_refused"
+        else asyncio.CancelledError()
+    )
+    admission_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"], refusal=expected, admission_gate=admission_gate
+    )
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    with _loop_errors() as errors:
+        route = asyncio.create_task(
+            _create(serving, stream=True, response_format="json")
+        )
+        await asyncio.wait_for(engine.admitting.wait(), timeout=5)
+        assert not route.done()
+        admission_gate.set()
+
+        with pytest.raises(type(expected)):
+            await asyncio.wait_for(route, timeout=5)
+        await _settle()
+
+        assert _tasks_left() == set()
+        assert errors == []
+
+
+# @spec PSTATE-INPUT-031
+@pytest.mark.parametrize("refusal_races_the_cancel", [False, True])
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_cancel_while_admitting_cancels_the_stream(
+    serving_cls, refusal_races_the_cancel, monkeypatch
+):
+    """Cancelling the route while the stream waits for its admission, alone or
+    in the same step as core refuses it, ends the stream's first read and
+    closes the stream, so `AsyncLLM` aborts it; the route aborts the request,
+    re-raises the cancellation and leaves no task and no unretrieved
+    exception behind."""
+    admission_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"],
+        admission_gate=admission_gate,
+        refusal=StreamAdmissionError("active_limit")
+        if refusal_races_the_cancel
+        else None,
+    )
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    with _loop_errors() as errors:
+        route = asyncio.create_task(
+            _create(serving, stream=True, response_format="json")
+        )
+        await asyncio.wait_for(engine.admitting.wait(), timeout=5)
+        if refusal_races_the_cancel:
+            admission_gate.set()
+        route.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(route, timeout=5)
+        await _settle()
+
+        if not refusal_races_the_cancel:
+            assert engine.cancelled
+            assert engine.closed
+        cast(AsyncMock, serving.engine_client.abort).assert_awaited_once()
+        assert _tasks_left() == set()
+        assert errors == []
+
+
+# @spec PSTATE-INPUT-031
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_cancelled_route_waits_for_the_stream_to_end(
+    serving_cls, monkeypatch
+):
+    """A route cancelled while the stream waits for its admission re-raises
+    the cancellation only after the cancelled stream has ended and closed."""
+    admission_gate = asyncio.Event()
+    teardown_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"],
+        admission_gate=admission_gate,
+        teardown_gate=teardown_gate,
+    )
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    try:
+        route = asyncio.create_task(
+            _create(serving, stream=True, response_format="json")
+        )
+        await asyncio.wait_for(engine.admitting.wait(), timeout=5)
+        route.cancel()
+        await asyncio.wait_for(engine.tearing_down.wait(), timeout=5)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        assert not route.done()
+        teardown_gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(route, timeout=5)
+        assert engine.closed
+        assert _tasks_left() == set()
+    finally:
+        # A failed assertion must not leave the stream waiting on a gate, or
+        # closing the loop would wait for it forever.
+        admission_gate.set()
+        teardown_gate.set()
+
+
+# @spec PSTATE-INPUT-031
+@pytest.mark.asyncio
+async def test_input_driven_closing_the_response_early_closes_the_stream(monkeypatch):
+    """Closing the response after its first event, as the API server does when
+    the client disconnects, closes the stream before its end and leaves no
+    task behind."""
+    monkeypatch.setattr(
+        _StubInputDrivenModel,
+        "get_streaming_diarized_parser_cls",
+        classmethod(lambda cls: _IncrementalDiarizedParser),
+    )
+    engine = _InputDrivenEngine(["hello", " world"])
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = await _create(serving, stream=True, response_format="diarized_json")
+    first_event = await asyncio.wait_for(anext(response), timeout=5)
+    await asyncio.wait_for(response.aclose(), timeout=5)
+
+    assert "hello" in first_event
+    assert engine.closed
+    assert not engine.ended
+    assert _tasks_left() == set()
+
+
+# @spec PSTATE-INPUT-031
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_cancelling_the_response_first_read_cancels_the_stream(
+    serving_cls, monkeypatch
+):
+    """Cancelling the response's first read while the first output has not
+    arrived cancels the stream's first read and closes the stream, leaving no
+    task and no unretrieved exception behind."""
+    first_output_gate = asyncio.Event()
+    engine = _InputDrivenEngine(
+        ["hello", " world"], first_output_gate=first_output_gate
+    )
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    with _loop_errors() as errors:
+        response = await asyncio.wait_for(
+            _create(serving, stream=True, response_format="json"), timeout=5
+        )
+        reader = asyncio.create_task(anext(response))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not reader.done()
+        reader.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, timeout=5)
+        await asyncio.wait_for(response.aclose(), timeout=5)
+        await _settle()
+
+        assert engine.cancelled
+        assert engine.closed
+        assert _tasks_left() == set()
+        assert errors == []
+
+
+# @spec PSTATE-INPUT-031
+@pytest.mark.parametrize("ending", ["refusal", "failure_read", "failure_dropped"])
+@pytest.mark.asyncio
+async def test_input_driven_stream_error_leaves_no_unretrieved_exception(
+    ending, monkeypatch
+):
+    """A refusal raises out of the route; a failure after the admission
+    reaches the response's body, or is dropped with a body that is never
+    read. Either way no exception is left unretrieved and no task is left."""
+    error = RequestError(code="model_failure", message="failed").to_exception()
+    engine = _InputDrivenEngine(
+        ["hello", " world"],
+        refusal=StreamAdmissionError("active_limit") if ending == "refusal" else None,
+        first_failure=None if ending == "refusal" else error,
+    )
+    serving = _input_driven_serving(OpenAIServingTranscription, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    with _loop_errors() as errors:
+        if ending == "refusal":
+            with pytest.raises(StreamAdmissionError):
+                await _create(serving, stream=True, response_format="json")
+        else:
+            response = await _create(serving, stream=True, response_format="json")
+            if ending == "failure_read":
+                events = _sse_events(await _sse_body(response))
+                assert [("error" in event) for event in events] == [True]
+            del response
+        await _settle()
+
+        assert len(engine.inputs) == (0 if ending == "refusal" else 1)
+        assert _tasks_left() == set()
+        assert errors == []
+
+
+# @spec PSTATE-INPUT-031
+@pytest.mark.parametrize("unread_text", [None, "early"])
+@_SERVING_CLASSES
+@pytest.mark.asyncio
+async def test_input_driven_stream_that_ends_unread_is_admitted(
+    serving_cls, unread_text, monkeypatch
+):
+    """A stream that ends before it reads an input, with no output or with
+    one, admits the route's response, which sends that output, if any, and
+    ends without an error."""
+    engine = _InputDrivenEngine(
+        ["hello", " world"], end_unread=True, unread_text=unread_text
+    )
+    serving = _input_driven_serving(serving_cls, engine)
+    _preprocess_into_two_chunks(serving, monkeypatch)
+
+    response = await asyncio.wait_for(
+        _create(serving, stream=True, response_format="json"), timeout=5
+    )
+    sse = await asyncio.wait_for(_sse_body(response), timeout=5)
+
+    assert not any("error" in event for event in _sse_events(sse))
+    assert _sse_delta_contents(sse) == ([] if unread_text is None else [unread_text])
+    assert sse.rstrip().endswith("data: [DONE]")
+    assert _tasks_left() == set()
