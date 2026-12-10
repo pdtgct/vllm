@@ -34,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStat
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
-from vllm.multimodal.inputs import MultiModalKwargsItem
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.utils.math_utils import cdiv
@@ -67,6 +67,11 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     FinishReason,
 )
+from vllm.v1.engine.input_driven import (
+    changed_fixed_parameter,
+    refused_parameter,
+    refused_stream_parameter,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     get_reusable_prefix_length,
@@ -83,13 +88,13 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.request import Request, RequestStatus, StreamEnd, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.request import same_structured_outputs
-from vllm.v1.token_buffer import extend_from_slice
-from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.token_buffer import TokenBuffer, extend_from_slice
+from vllm.v1.utils import ConstantList, record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
@@ -100,6 +105,11 @@ class Scheduler(SchedulerInterface):
     has_unrecomputable_state: bool = False
     compacts_state_history: bool = False
     state_reads_positions: bool = False
+    # Whether the model's state streams are input-driven: each input runs
+    # whole in one row and no emitted token is fed back (PSTATE-DECL-019).
+    input_driven: bool = False
+    # The most tokens one row of an input-driven model returns.
+    row_bound: int | None = None
 
     def __init__(
         self,
@@ -180,6 +190,15 @@ class Scheduler(SchedulerInterface):
             self.state_resumable_stops = (
                 vllm_config.model_config.persistent_state_resumable_stops
             )
+            self.input_driven = (
+                vllm_config.model_config.persistent_state_stream_mode == "input_driven"
+            )
+            if self.input_driven:
+                # @spec PSTATE-DECL-021: no stop of the mode is resumable.
+                self.state_resumable_stops = frozenset()
+                self.row_bound = (
+                    vllm_config.model_config.persistent_state_max_row_output_tokens
+                )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -309,6 +328,12 @@ class Scheduler(SchedulerInterface):
         # State streams an input ended in add_request, freed and awaiting
         # their terminal output, each with the error that output carries.
         self.ended_state_streams: list[tuple[Request, RequestError | None]] = []
+        # Plain requests of an input-driven model that add_request refused,
+        # never held, each with the error of its one output.
+        self.refused_requests: list[tuple[Request, RequestError]] = []
+        # Requests whose input a step left unscheduled for a budget, each with
+        # its service-order key (PSTATE-INPUT-011).
+        self.deferred_inputs: dict[Request, tuple[int, int, float]] = {}
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
@@ -817,12 +842,153 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        def schedule_input(request: Request) -> bool | None:
+            """Schedule the input an input-driven request holds whole: the held
+            input of a running stream, or a first input or a plain request
+            admitted from the waiting queue. Return True if scheduled, False if
+            a budget is short, and None if the KV cache has no room."""
+            # @spec PSTATE-INPUT-007 PSTATE-INPUT-008 PSTATE-INPUT-009
+            # @spec PSTATE-INPUT-010 PSTATE-INPUT-027
+            nonlocal token_budget, input_budget, encoder_compute_budget
+            nonlocal num_scheduled_encoder_inputs
+            num_new_tokens = request.num_tokens - request.num_computed_tokens
+            # Whole or not at all; the arrival check keeps every input within
+            # the position clamp.
+            if num_new_tokens > min(token_budget, input_budget - draft_slots):
+                return False
+            encoder_inputs_to_schedule: list[int] = []
+            external_load_encoder_input: list[int] = []
+            duplicate_encoder_inputs: list[int] = []
+            new_encoder_compute_budget = encoder_compute_budget
+            if request.has_encoder_inputs:
+                (
+                    encoder_inputs_to_schedule,
+                    num_encoded_tokens,
+                    new_encoder_compute_budget,
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                ) = self._try_schedule_encoder_inputs(
+                    request,
+                    # An encoder-decoder layout encodes its items at position 0.
+                    0 if self.is_encoder_decoder else request.num_computed_tokens,
+                    num_new_tokens,
+                    encoder_compute_budget,
+                )
+                if num_encoded_tokens != num_new_tokens:
+                    # Keep none of the attempt's encoder cache references.
+                    if not self.is_encoder_decoder:
+                        self.encoder_cache_manager.free(request)
+                    return False
+            num_encoder_tokens = 0
+            if self.is_encoder_decoder and encoder_inputs_to_schedule:
+                num_encoder_tokens = sum(
+                    request.get_num_encoder_embeds(i)
+                    for i in encoder_inputs_to_schedule
+                )
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+                num_encoder_tokens=num_encoder_tokens,
+                full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                has_scheduled_reqs=bool(self.running),
+            )
+            if new_blocks is None:
+                if request.has_encoder_inputs and not self.is_encoder_decoder:
+                    self.encoder_cache_manager.free(request)
+                return None
+
+            request_id = request.request_id
+            if request.status == RequestStatus.RUNNING:
+                scheduled_running_reqs.append(request)
+                req_to_new_blocks[request_id] = new_blocks
+            else:
+                # Admitted as the waiting loop admits a request.
+                self.waiting.remove_request(request)
+                self.deferred_waiting.discard(request)
+                self.resumed_streaming_sessions.discard(request)
+                self.running.append(request)
+                if self.log_stats:
+                    request.record_event(
+                        EngineCoreEventType.SCHEDULED, scheduled_timestamp
+                    )
+                if request.prefill_stats and request.num_preemptions <= 0:
+                    request.prefill_stats.set(
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        num_local_cached_tokens=0,
+                        num_external_cached_tokens=0,
+                    )
+                scheduled_new_reqs.append(request)
+                req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(
+                    request_id
+                )
+                request.status = RequestStatus.RUNNING
+                self._set_kv_fetch_stage(request, None)
+                self._unreserve_parked(request)
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            if encoder_inputs_to_schedule:
+                scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
+                if iteration_details is not None:
+                    num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
+                encoder_compute_budget = new_encoder_compute_budget
+            if encoder_inputs_to_schedule or external_load_encoder_input:
+                self._allocate_encoder_inputs(
+                    request,
+                    encoder_inputs_to_schedule + external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                )
+            return True
+
+        # Inputs of an input-driven model that this step examined and found a
+        # budget short for, and the requests the deferred queue's service
+        # scheduled.
+        found_short: list[Request] = []
+        serviced: set[Request] = set()
+        if self.deferred_inputs and self._pause_state != PauseState.PAUSED_ALL:
+            # @spec PSTATE-INPUT-013 PSTATE-INPUT-015 PSTATE-INPUT-016
+            # @spec PSTATE-INPUT-017
+            for request in sorted(
+                self.deferred_inputs, key=self.deferred_inputs.__getitem__
+            ):
+                if not self._deferred_input_eligible(request):
+                    continue
+                scheduled = schedule_input(request)
+                if scheduled is False:
+                    break
+                if scheduled:
+                    del self.deferred_inputs[request]
+                    serviced.add(request)
+
         # First, schedule the RUNNING requests.
         req_index = 0
+        running_stopped_on_budget = True
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+
+            if self.input_driven:
+                # @spec PSTATE-ASYNC-007 PSTATE-INPUT-014: no length hold-back
+                # or barrier; a request with a deferred input or served this
+                # step is passed over.
+                if (
+                    request in serviced
+                    or request in self.deferred_inputs
+                    or not self._holds_input(request)
+                ):
+                    req_index += 1
+                    continue
+                scheduled = schedule_input(request)
+                if scheduled is None:
+                    # @spec PSTATE-PRES-001: never preempted; it waits.
+                    running_stopped_on_budget = False
+                    break
+                if not scheduled:
+                    found_short.append(request)
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -1086,6 +1252,13 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                 )
 
+        # Running streams the loop stopped on an exhausted budget before.
+        running_not_reached = (
+            self.running[req_index:]
+            if self.input_driven and running_stopped_on_budget
+            else []
+        )
+
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
         scheduled_loras: set[int] = set()
@@ -1127,6 +1300,9 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Whether the loop stopped on an exhausted budget or at a head that
+            # does not fit, before the inputs behind it (PSTATE-INPUT-011).
+            waiting_stopped_on_budget = False
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1149,14 +1325,23 @@ class Scheduler(SchedulerInterface):
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
+                    waiting_stopped_on_budget = token_budget <= 0
                     break
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
+                    waiting_stopped_on_budget = not loads_only and (
+                        input_budget <= draft_slots
+                    )
                     break
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if self.deferred_inputs and request in self.deferred_inputs:
+                    # @spec PSTATE-INPUT-014
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1463,6 +1648,7 @@ class Scheduler(SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
+                        waiting_stopped_on_budget = True
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
@@ -1528,6 +1714,9 @@ class Scheduler(SchedulerInterface):
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
+                        if self.input_driven:
+                            # Its encoder budget or cache is short.
+                            found_short.append(request)
                         skip_request(request_queue)
                         continue
 
@@ -1750,6 +1939,29 @@ class Scheduler(SchedulerInterface):
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
+            if self.input_driven and waiting_stopped_on_budget:
+                found_short.extend(
+                    r
+                    for r in self.waiting
+                    if r.status == RequestStatus.WAITING
+                    and self._deferred_input_eligible(r)
+                )
+
+        if self.input_driven:
+            # @spec PSTATE-INPUT-011 PSTATE-INPUT-012: the inputs this step left
+            # unscheduled for a budget join the deferred queue, in arrival order,
+            # before promotion runs.
+            found_short.extend(
+                r
+                for r in running_not_reached
+                if self._holds_input(r) and self._deferred_input_eligible(r)
+            )
+            self._defer_inputs(
+                r
+                for r in found_short
+                if r not in serviced and r.request_id not in num_scheduled_tokens
+            )
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -1852,7 +2064,10 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             encoder_input_updates=self._get_encoder_input_updates(
-                num_scheduled_tokens, new_reqs_data, scheduled_encoder_inputs
+                num_scheduled_tokens,
+                new_reqs_data,
+                scheduled_encoder_inputs,
+                cached_reqs_data,
             ),
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
@@ -1998,6 +2213,8 @@ class Scheduler(SchedulerInterface):
             # in order.
             if request.has_encoder_inputs:
                 self._free_encoder_inputs(request)
+            if self.input_driven:
+                self._promote_input(request)
 
         # Clear the finished and preempted request IDs.
         # NOTE: We shouldn't just clear() here because it will also affect
@@ -2062,9 +2279,12 @@ class Scheduler(SchedulerInterface):
         session.update_block_hashes()
         session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
-        session.sampling_params = update.sampling_params
+        if not self.input_driven:
+            # @spec PSTATE-DECL-028 PSTATE-DECL-029: an input-driven stream keeps
+            # its admission parameters as its snapshot.
+            session.sampling_params = update.sampling_params
+            session.max_tokens = update.max_tokens
         session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
-        session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
             # A session preempted before it parked has no slot. A state
@@ -2157,10 +2377,23 @@ class Scheduler(SchedulerInterface):
         new_block_ids: list[tuple[list[int], ...] | None] = []
         num_computed_tokens: list[int] = []
         num_output_tokens: list[int] = []
+        new_mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
+        new_prompt_token_ids: dict[str, list[int]] = {}
+        new_position_offsets: dict[str, int] = {}
 
         for req in running_reqs:
             req_id = req.request_id
             req_ids.append(req_id)
+            if self.input_driven:
+                # @spec PSTATE-INPUT-018 PSTATE-INPUT-019: every later input of a
+                # stream is a delivery to its kept row; promotion binds new
+                # lists, so the delivery keeps the lists it refers to.
+                assert req.prompt_token_ids is not None
+                new_prompt_token_ids[req_id] = req.prompt_token_ids
+                if req.mm_features:
+                    new_mm_features[req_id] = req.mm_features
+                if self.state_reads_positions:
+                    new_position_offsets[req_id] = req.position_offset
             is_prefill = req.is_prefill_chunk
             # NOTE: In PP+async scheduling, we consume token ids via a direct GPU
             # broadcast path (`input_batch.prev_sampled_token_ids`), so we can
@@ -2196,6 +2429,9 @@ class Scheduler(SchedulerInterface):
             new_block_ids=new_block_ids,
             num_computed_tokens=num_computed_tokens,
             num_output_tokens=num_output_tokens,
+            new_mm_features=new_mm_features,
+            new_prompt_token_ids=new_prompt_token_ids,
+            new_position_offsets=new_position_offsets,
         )
 
     def _reject_on_encoder_cache_embed_mismatch(
@@ -2858,7 +3094,6 @@ class Scheduler(SchedulerInterface):
         if failed_req_ids:
             # finish_requests ignores an id the scheduler no longer holds.
             error_req_ids.update(failed_req_ids)
-
         if error_req_ids:
             error_reqs = self.finish_requests(
                 error_req_ids, RequestStatus.FINISHED_ERROR
@@ -3125,6 +3360,8 @@ class Scheduler(SchedulerInterface):
             if update is None:
                 # Streaming request finished.
                 return True
+            # Only an input-driven stream, which never resumes, queues an end.
+            assert isinstance(update, StreamingUpdate)
             if self._update_request_as_session(request, update):
                 return False
             if self.has_unrecomputable_state:
@@ -3169,6 +3406,7 @@ class Scheduler(SchedulerInterface):
         scheduled: dict[str, int],
         new_requests: list[NewRequestData],
         scheduled_encoder_inputs: dict[str, list[int]],
+        cached_requests: CachedRequestData | None = None,
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
         # SHM descriptors follow the processor cache's separate ACK protocol;
@@ -3176,11 +3414,17 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
-            self._pending_encoder_input_ids[new_request.req_id] = {
-                i
-                for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
-            }
+            self._pending_encoder_input_ids[new_request.req_id] = (
+                self._installed_encoder_input_ids(new_request.mm_features)
+            )
+        if cached_requests is not None:
+            # @spec PSTATE-INPUT-020: a delivery replaces the row's features.
+            for req_id in cached_requests.new_prompt_token_ids:
+                self._pending_encoder_input_ids[req_id] = (
+                    self._installed_encoder_input_ids(
+                        cached_requests.new_mm_features.get(req_id, ())
+                    )
+                )
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
@@ -3202,6 +3446,10 @@ class Scheduler(SchedulerInterface):
                     updates.setdefault(req_id, {})[input_id] = data
                     pending.add(input_id)
 
+            if self.input_driven:
+                # A delivery replaces the row's features; promotion resets
+                # the progress this measures.
+                continue
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
             computed = request.num_computed_tokens - max(
@@ -3217,6 +3465,16 @@ class Scheduler(SchedulerInterface):
                     updates.setdefault(req_id, {})[input_id] = None
                     pending.remove(input_id)
         return updates
+
+    @staticmethod
+    def _installed_encoder_input_ids(
+        mm_features: Iterable[MultiModalFeatureSpec],
+    ) -> set[int]:
+        return {
+            i
+            for i, feature in enumerate(mm_features)
+            if feature.data is not None and "address" not in feature.data
+        }
 
     def _free_encoder_inputs(self, request: Request) -> None:
         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
@@ -3317,6 +3575,22 @@ class Scheduler(SchedulerInterface):
 
     def add_request(self, request: Request) -> None:
         existing = self.requests.get(request.request_id)
+        if self.input_driven:
+            if existing is not None and existing.resumable:
+                self._add_stream_input(existing, request)
+                return
+            if existing is None and not request.resumable:
+                if (error := self._plain_request_refusal(request)) is not None:
+                    request.status = RequestStatus.FINISHED_ERROR
+                    self.refused_requests.append((request, error))
+                    return
+            elif existing is None:
+                if (end := self._input_end(request, None)) is not None:
+                    # The input that opens the stream ends it: nothing is held.
+                    request.status = end.status
+                    self.ended_state_streams.append((request, end.error))
+                    return
+                request.accepted_position_length = request.num_prompt_tokens
         if existing is not None:
             update = StreamingUpdate.from_request(request)
             if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
@@ -3367,6 +3641,254 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
+
+    def _add_stream_input(self, stream: Request, request: Request) -> None:
+        """Check `request`, an input or the close of the input-driven stream
+        `stream`, and queue it, fold it as the first input, or end the stream
+        with it."""
+        # @spec PSTATE-END-001 PSTATE-INPUT-001 PSTATE-INPUT-002
+        assert stream.streaming_queue is not None
+        if self._end_entry(stream) is not None:
+            # An input or close after the stream's end entry is dropped.
+            return
+        update = StreamingUpdate.from_request(request)
+        if update is None:
+            # @spec PSTATE-END-006
+            end: StreamEnd | None = StreamEnd(RequestStatus.FINISHED_STOPPED)
+        else:
+            end = self._input_end(request, stream)
+        if end is not None:
+            self._queue_end(stream, end)
+            return
+        assert update is not None
+        stream.accepted_position_length += request.num_prompt_tokens
+        if stream.num_computed_tokens == 0 and not stream.num_tokens:
+            # The first input of an admitted stream becomes its prompt.
+            self._update_request_as_session(stream, update)
+            return
+        stream.streaming_queue.append(update)
+        self._promote_input(stream)
+        if stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            # @spec PSTATE-ADMIT-028: an idle stream runs again.
+            self.kv_holding_waiting.remove_request(stream)
+            self.deferred_waiting.discard(stream)
+            stream.status = RequestStatus.RUNNING
+            self.running.append(stream)
+            self.num_waiting_for_streaming_input -= 1
+
+    @staticmethod
+    def _end_entry(stream: Request) -> StreamEnd | None:
+        """The end entry of an input-driven stream, always its last queued."""
+        queue = stream.streaming_queue
+        if queue and isinstance(last := queue[-1], StreamEnd):
+            return last
+        return None
+
+    @staticmethod
+    def _holds_input(request: Request) -> bool:
+        """Whether an input-driven request holds an input it has not
+        scheduled."""
+        return request.num_computed_tokens < request.num_tokens
+
+    def _has_accepted_work(self, stream: Request) -> bool:
+        """Whether an input-driven stream holds or queues an accepted input or
+        has a row in flight."""
+        return (
+            self._holds_input(stream)
+            or bool(stream.streaming_queue)
+            or stream.num_in_flight_tokens > 0
+        )
+
+    def _input_end(self, request: Request, stream: Request | None) -> StreamEnd | None:
+        """The end entry that `request`, an input of an input-driven stream,
+        becomes under checks (3) to (5) of PSTATE-END-001, or None if it
+        passes them.
+
+        Args:
+            request: The arriving input.
+            stream: The stream the input continues, or None for the input
+                that opens it.
+
+        """
+        # @spec PSTATE-DECL-024 PSTATE-DECL-025 PSTATE-DECL-030 PSTATE-DECL-034
+        params = request.sampling_params
+        refusal = refused_stream_parameter(params, request.lora_request)
+        if (
+            refusal is None
+            and stream is not None
+            and params is not None
+            and stream.sampling_params is not None
+        ):
+            refusal = changed_fixed_parameter(params, stream.sampling_params)
+        if refusal is not None:
+            return StreamEnd(RequestStatus.FINISHED_ERROR, refusal.to_request_error())
+        # @spec PSTATE-INPUT-026: the length the accepted inputs reach, or the
+        # compacted layout, frontier token and input.
+        num_tokens = request.num_prompt_tokens
+        if stream is None:
+            length = num_tokens
+        elif self.state_reads_positions:
+            length = stream.accepted_position_length + num_tokens
+        else:
+            length = min(stream.num_tokens, 1) + num_tokens
+        if length + self.num_sampled_tokens_per_step > self.max_model_len:
+            return StreamEnd(RequestStatus.FINISHED_LENGTH_CAPPED)
+        if (error := self._input_fit_error(request)) is not None:
+            return StreamEnd(RequestStatus.FINISHED_ERROR, error)
+        return None
+
+    def _plain_request_refusal(self, request: Request) -> RequestError | None:
+        """The error that refuses `request`, a plain request of an
+        input-driven model, at its ADD, or None."""
+        # @spec PSTATE-INPUT-028 PSTATE-DECL-024 PSTATE-DECL-025
+        refusal = refused_parameter(request.sampling_params, request.lora_request)
+        if refusal is not None:
+            return refusal.to_request_error()
+        return self._input_fit_error(request)
+
+    def _input_fit_error(self, request: Request) -> RequestError | None:
+        """The error for an input of an input-driven model that cannot fit an
+        otherwise empty step, or None."""
+        # @spec PSTATE-END-001 PSTATE-INPUT-028
+        num_tokens = request.num_prompt_tokens
+        for name, budget in (
+            ("token budget", self.max_num_scheduled_tokens),
+            ("input budget", self.scheduler_config.max_num_batched_tokens),
+        ):
+            if num_tokens > budget:
+                return RequestError(
+                    code="validation_error",
+                    message=f"The input's {num_tokens} tokens exceed the {name} "
+                    f"of one step ({budget})",
+                )
+        features = request.mm_features
+        if not self.is_encoder_decoder:
+            # A step encodes an item that repeats in the input once.
+            features = list({f.identifier: f for f in features}.values())
+        total_embeds = sum(f.mm_position.get_num_embeds() for f in features)
+        for name, budget in (
+            ("encoder compute budget", self.max_num_encoder_input_tokens),
+            ("encoder cache", self.encoder_cache_manager.cache_size),
+        ):
+            if total_embeds > budget:
+                return RequestError(
+                    code="validation_error",
+                    message=f"The input's multimodal items need {total_embeds} "
+                    f"encoder embeddings, more than the {name} of one step "
+                    f"({budget})",
+                )
+        return None
+
+    def queue_stream_end(
+        self,
+        request_id: str,
+        status: RequestStatus,
+        error: RequestError | None = None,
+    ) -> None:
+        """End the held input-driven stream `request_id` with an input that the
+        engine core's ADD guards or preprocessing rejected, as check (2) of
+        PSTATE-END-001: the end entry follows the accepted inputs, or ends the
+        stream at once into `ended_state_streams`."""
+        # @spec PSTATE-END-001 PSTATE-END-002 PSTATE-END-004
+        stream = self.requests.get(request_id)
+        if stream is not None and stream.resumable and self._end_entry(stream) is None:
+            self._queue_end(stream, StreamEnd(status, error))
+
+    def _queue_end(self, stream: Request, end: StreamEnd) -> None:
+        """Make `end` the end entry of an input-driven stream, or end the
+        stream at once if it has no accepted input left and no row in flight.
+
+        Promotion reaches the end entry once it heads the queue of a stream
+        that holds no input; the stream then ends when core collects its last
+        row in flight (PSTATE-END-004).
+        """
+        # @spec PSTATE-END-002 PSTATE-END-004 PSTATE-END-006 PSTATE-INPUT-003
+        assert stream.streaming_queue is not None
+        if self._has_accepted_work(stream):
+            stream.streaming_queue.append(end)
+            self._promote_input(stream)
+        else:
+            self._end_parked_stream(stream, end.status, end.error)
+
+    def _deferred_input_eligible(self, request: Request) -> bool:
+        """Whether no gate other than a budget holds back the input of
+        `request` in this step: a running stream's held input, or a waiting
+        first input or plain request."""
+        # @spec PSTATE-INPUT-015
+        if request.status == RequestStatus.RUNNING:
+            return self._pause_state != PauseState.PAUSED_ALL
+        if self._pause_state != PauseState.UNPAUSED:
+            return False
+        # A first input converts its admission's reservation.
+        num_active = (
+            len(self.running)
+            + self.num_waiting_for_streaming_input
+            + len(self.resumed_streaming_sessions)
+        )
+        return (
+            request in self.resumed_streaming_sessions
+            or num_active < self.max_num_active_reqs
+        )
+
+    def _defer_inputs(self, requests: Iterable[Request]) -> None:
+        """Add to the deferred queue the inputs of `requests` it does not
+        hold, behind those it holds, in arrival order; the priority policy
+        orders it by priority first."""
+        # @spec PSTATE-INPUT-011 PSTATE-INPUT-012 PSTATE-INPUT-017
+        for request in sorted(requests, key=lambda r: r.arrival_time):
+            if request not in self.deferred_inputs:
+                priority = (
+                    request.priority if self.policy == SchedulingPolicy.PRIORITY else 0
+                )
+                self.deferred_inputs[request] = (
+                    priority,
+                    self.current_step,
+                    request.arrival_time,
+                )
+
+    def _promote_input(self, request: Request) -> None:
+        """Make the head of an input-driven request's queue its held input once
+        it holds none and has run its first input: bind the request to the
+        compacted layout, the frontier token and the input.
+
+        An end entry at the head stays queued: the stream ends when its last
+        row in flight is collected.
+        """
+        # @spec PSTATE-INPUT-003 PSTATE-INPUT-004 PSTATE-INPUT-005
+        # @spec PSTATE-INPUT-025 PSTATE-HIST-002 PSTATE-HIST-008
+        queue = request.streaming_queue
+        if (
+            not queue
+            or not isinstance(update := queue[0], StreamingUpdate)
+            or request.num_computed_tokens == 0
+            or self._holds_input(request)
+        ):
+            return
+        queue.popleft()
+        if request.mm_features and not self.is_encoder_decoder:
+            # An encoder-decoder request released its items once scheduled.
+            self.encoder_cache_manager.free(request)
+        num_replaced = request.num_tokens
+        layout = TokenBuffer((request._all_token_ids[-1],))
+        layout.extend(update.prompt_token_ids or ())
+        # Bind new lists: scheduler outputs already built keep the old ones.
+        request.prompt_token_ids = layout
+        request._all_token_ids = TokenBuffer(layout)
+        request.all_token_ids = ConstantList(request._all_token_ids)
+        # An encoder-decoder item sits at position 0 of every layout.
+        shift = 0 if self.is_encoder_decoder else 1
+        mm_features = update.mm_features or []
+        for mm_feature in mm_features:
+            mm_feature.mm_position = replace(
+                mm_feature.mm_position, offset=mm_feature.mm_position.offset + shift
+            )
+        request.mm_features = list(mm_features)
+        request.num_prompt_tokens = len(layout)
+        request.num_computed_tokens = 1
+        request.block_hashes = []
+        request.arrival_time = update.arrival_time
+        if self.state_reads_positions:
+            request.position_offset += num_replaced - 1
 
     def admit_stream(self, request: Request) -> str | None:
         """Admit `request` as a parked state stream with an empty prompt, or
@@ -3420,6 +3942,10 @@ class Scheduler(SchedulerInterface):
         if (reason := self.stream_admission_refusal()) is not None:
             return reason
         self.add_request(request)
+        if request.is_finished():
+            # An input-driven opener that its own input ended; its terminal
+            # output waits in ended_state_streams.
+            return None
         # The reservation starts now, as it would on a first input after
         # admit_stream, so a second opener sees it.
         self.resumed_streaming_sessions.add(request)
@@ -3527,6 +4053,7 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
+        self.deferred_inputs.pop(request, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
