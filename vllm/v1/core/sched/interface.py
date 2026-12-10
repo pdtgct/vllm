@@ -41,6 +41,7 @@ class SchedulerInterface(ABC):
     # engine core calls none of the state-stream members below.
     has_unrecomputable_state: bool = False
     ended_state_streams: "list[tuple[Request, RequestError | None]]"
+    refused_requests: "list[tuple[Request, RequestError]]"
 
     @abstractmethod
     def __init__(
@@ -176,6 +177,17 @@ class SchedulerInterface(ABC):
     def changes_structured_outputs(self, request: "Request") -> bool:
         """Whether a continuation of a held persistent-state stream carries
         other structured outputs than the stream opened with."""
+        raise NotImplementedError
+
+    def queue_stream_end(
+        self,
+        request_id: str,
+        status: "RequestStatus",
+        error: "RequestError | None" = None,
+    ) -> None:
+        """End a held input-driven stream with an input that the engine core
+        rejected: behind its accepted inputs, or at once into
+        `ended_state_streams`."""
         raise NotImplementedError
 
     def holds_stream(self, request_id: str) -> bool:
