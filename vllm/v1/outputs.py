@@ -310,6 +310,11 @@ class ModelRunnerOutput:
     # Requests whose state the model could not advance in this step.
     failed_req_ids: set[str] | None = None
 
+    # @spec PSTATE-FAIL-012: rows of an input-driven model whose sampled count
+    # was invalid (below 0 or above the row bound); a row here is not also
+    # in `failed_req_ids`.
+    row_bound_exceeded_req_ids: set[str] | None = None
+
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 

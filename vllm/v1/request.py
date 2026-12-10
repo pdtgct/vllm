@@ -447,6 +447,8 @@ class RequestStatus(enum.IntEnum):
     FINISHED_IGNORED = enum.auto()
     FINISHED_ERROR = enum.auto()
     FINISHED_REPETITION = enum.auto()
+    # An input-driven plain request whose row was applied.
+    FINISHED_INPUT_COMPLETE = enum.auto()
 
     def __str__(self) -> str:
         return self.name
@@ -472,4 +474,6 @@ _FINISHED_REASON_MAP = {
     RequestStatus.FINISHED_ERROR: FinishReason.ERROR,
     RequestStatus.WAITING_FOR_STREAMING_REQ: FinishReason.STOP,
     RequestStatus.FINISHED_REPETITION: FinishReason.REPETITION,
+    # @spec PSTATE-REPORT-011
+    RequestStatus.FINISHED_INPUT_COMPLETE: FinishReason.INPUT_COMPLETE,
 }

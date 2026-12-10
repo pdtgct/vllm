@@ -2278,6 +2278,15 @@ class ModelConfig:
     def persistent_state_chunked_prefill(self) -> bool:
         return self._model_info.persistent_state_chunked_prefill
 
+    # @spec PSTATE-DECL-019
+    @property
+    def persistent_state_stream_mode(self) -> Literal["turn", "input_driven"]:
+        return self._model_info.persistent_state_stream_mode
+
+    @property
+    def persistent_state_max_row_output_tokens(self) -> int | None:
+        return self._model_info.persistent_state_max_row_output_tokens
+
     @property
     def speculator_config_class(self) -> str | None:
         """For a speculative decoding draft model, the config class of the
