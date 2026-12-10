@@ -686,6 +686,29 @@ def test_end_with_two_rows_in_flight_frees_the_stream_at_once(
     _assert_ended_after_free(core, free_pages, finish_reason)
 
 
+# @spec PSTATE-END-010 PSTATE-PAGE-008
+def test_recovery_leaves_no_dropped_row_for_a_request_reusing_the_id(monkeypatch):
+    """Recovery discards the rows in flight with the stream it ends, so the
+    row of a plain request that reuses the stream's id is not dropped in place
+    of one of them."""
+    core, _ = _core(monkeypatch, async_scheduling=True)
+    _open_stream(core, 2, 2)
+    in_flight = [core.scheduler.schedule(), core.scheduler.schedule()]
+    assert ["s" in step.num_scheduled_tokens for step in in_flight] == [True, True]
+    _recover_under_fail_policy(core)
+
+    _add(core, _input(continuation=False, resumable=False))
+    _, outputs = rows_step(core.scheduler, {"s": [TOKEN]})
+
+    [output] = [o for eco in outputs.values() for o in eco.outputs]
+    assert (output.request_id, output.finish_reason, output.terminal) == (
+        "s",
+        INPUT_COMPLETE,
+        False,
+    )
+    assert output.new_token_ids == [TOKEN]
+
+
 # Plain requests
 
 PLAIN_REFUSALS = [

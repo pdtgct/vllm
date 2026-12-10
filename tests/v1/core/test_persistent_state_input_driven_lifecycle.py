@@ -726,6 +726,46 @@ def test_page_freed_with_rows_in_flight_is_fresh_for_its_next_owner(
     assert new_request_data(third, "new").num_computed_tokens == 0
 
 
+# @spec PSTATE-PAGE-008 PSTATE-END-009 PSTATE-END-010 PSTATE-FAIL-015
+@pytest.mark.parametrize("late_failure", [None, "failed", "overflow"])
+@pytest.mark.parametrize("ending", ["abort", "stop_row", "failure"])
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_rows_in_flight_of_an_ended_stream_skip_a_request_reusing_its_id(
+    monkeypatch, async_scheduling, ending, late_failure
+):
+    """A single request may reuse the id of a stream that ended with a row in
+    flight; that row's tokens and failure stay the ended stream's."""
+    scheduler = make_scheduler(
+        monkeypatch, facts=INPUT_DRIVEN_FACTS, async_scheduling=async_scheduling
+    )
+    open_input_driven(scheduler, "s", 4, 5)
+    first, second = schedule_two_rows(scheduler, "s")
+    if ending == "abort":
+        scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+    rows = {"s": [11, EOS] if ending == "stop_row" else [11]}
+    collect(scheduler, first, rows, failed={"s"} if ending == "failure" else None)
+    assert "s" not in scheduler.requests
+
+    plain = plain_request("s")
+    scheduler.add_request(plain)
+    third = scheduler.schedule()
+    late_outputs = collect(
+        scheduler,
+        second,
+        {"s": [12]},
+        failed={"s"} if late_failure == "failed" else None,
+        overflow={"s"} if late_failure == "overflow" else None,
+    )
+
+    assert not outputs_for(late_outputs, "s")
+    assert plain.status == RequestStatus.RUNNING
+    assert plain.num_in_flight_tokens == third.num_scheduled_tokens["s"]
+    [finished] = outputs_for(collect(scheduler, third, {"s": [21]}), "s")
+    assert (finished.finish_reason, finished.new_token_ids) == (INPUT_COMPLETE, [21])
+    assert plain.status == RequestStatus.FINISHED_INPUT_COMPLETE
+    assert plain.num_in_flight_tokens == 0
+
+
 # Admission, idle and running
 
 

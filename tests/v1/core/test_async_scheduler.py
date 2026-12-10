@@ -144,6 +144,29 @@ def test_abort():
         assert req.num_output_tokens == abort_order_copy.index(i)
 
 
+def test_aborted_request_output_skips_a_request_reusing_its_id():
+    """The steps still in flight when a request is aborted belong to it: a
+    later request with the same id receives none of their output."""
+    scheduler = create_scheduler(async_scheduling=True)
+    (old,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(old)
+    in_flight = [scheduler.schedule(), scheduler.schedule()]
+    assert all("r" in output.num_scheduled_tokens for output in in_flight)
+    scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+
+    (new,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(new)
+    sched_output = scheduler.schedule()
+    for output in in_flight:
+        scheduler.update_from_output(output, _make_model_runner_output(output))
+
+    assert new.num_output_tokens == 0
+    assert new.num_in_flight_tokens == sched_output.num_scheduled_tokens["r"]
+    scheduler.update_from_output(sched_output, _make_model_runner_output(sched_output))
+    assert new.num_output_tokens == 1
+    assert new.num_in_flight_tokens == 0
+
+
 def test_connector_metadata_precedes_async_placeholder_advance(monkeypatch):
     """Mirroring must see earlier unresolved outputs, excluding the current step."""
     scheduler = create_scheduler(
@@ -318,6 +341,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     scheduler.grammar_compile_error_reqs = {}
     scheduler.encoder_cache_mismatch_reqs = set()
     scheduler.dropped_streaming_updates = []
+    scheduler.freed_in_flight_tokens = {}
     scheduler.vllm_config = Mock()
     scheduler.aux_output_connector = None
     scheduler.return_sampling_mask = False

@@ -165,6 +165,8 @@ class EngineCoreSentinel:
         else:
             aborted = scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
             engine._send_abort_outputs(aborted)
+        # Recovery discards the outputs in flight, freed requests' included.
+        scheduler.freed_in_flight_tokens.clear()
 
         if (
             hasattr(engine.model_executor, "is_failed")

@@ -284,6 +284,10 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        # req_id -> tokens of the steps still in flight for requests already
+        # freed. Steps return in order, so these rows come back before any row
+        # of a later request that reuses the id, and are skipped.
+        self.freed_in_flight_tokens: dict[str, int] = {}
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -2766,6 +2770,21 @@ class Scheduler(SchedulerInterface):
         # @spec PSTATE-FAIL-002
         failed_req_ids = model_runner_output.failed_req_ids
         row_bound_exceeded_req_ids = model_runner_output.row_bound_exceeded_req_ids
+        # @spec PSTATE-PAGE-008 PSTATE-END-009 PSTATE-END-010 PSTATE-FAIL-015:
+        # skip each row that ran for a freed request, so that neither its tokens
+        # nor its failure reach a later request with the same id.
+        freed_row_req_ids = (
+            self._take_freed_rows(num_scheduled_tokens)
+            if self.freed_in_flight_tokens
+            else None
+        )
+        if freed_row_req_ids:
+            if failed_req_ids:
+                failed_req_ids = failed_req_ids - freed_row_req_ids
+            if row_bound_exceeded_req_ids:
+                row_bound_exceeded_req_ids = (
+                    row_bound_exceeded_req_ids - freed_row_req_ids
+                )
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -2800,6 +2819,8 @@ class Scheduler(SchedulerInterface):
         }
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
+            if freed_row_req_ids and req_id in freed_row_req_ids:
+                continue
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
@@ -4191,7 +4212,28 @@ class Scheduler(SchedulerInterface):
     def _free_blocks(self, request: Request):
         assert request.is_finished()
         self._free_request_blocks(request)
+        if request.num_in_flight_tokens > 0:
+            req_id = request.request_id
+            self.freed_in_flight_tokens[req_id] = (
+                self.freed_in_flight_tokens.get(req_id, 0)
+                + request.num_in_flight_tokens
+            )
         del self.requests[request.request_id]
+
+    def _take_freed_rows(self, num_scheduled_tokens: dict[str, int]) -> set[str]:
+        """Return the ids whose row in this step ran for a freed request, and
+        count those rows off `freed_in_flight_tokens`."""
+        freed_row_req_ids: set[str] = set()
+        for req_id, num_tokens in list(self.freed_in_flight_tokens.items()):
+            num_scheduled = num_scheduled_tokens.get(req_id)
+            if num_scheduled is None:
+                continue
+            freed_row_req_ids.add(req_id)
+            if num_tokens > num_scheduled:
+                self.freed_in_flight_tokens[req_id] = num_tokens - num_scheduled
+            else:
+                del self.freed_in_flight_tokens[req_id]
+        return freed_row_req_ids
 
     @property
     def pause_state(self) -> PauseState:
