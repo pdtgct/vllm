@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -37,6 +38,7 @@ from vllm.model_executor.models.interfaces import SupportsRealtime, supports_rea
 from vllm.plugins import load_general_plugins
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.vmm_driver import vmm_unavailable_reason
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore
@@ -773,7 +775,7 @@ class _CoreDriver:
 
     def __init__(self, core: EngineCore) -> None:
         self.core = core
-        self.scheduler = core.scheduler
+        self.scheduler = cast(Scheduler, core.scheduler)
         self.turns: dict[str, list[list[int]]] = {}
         self.reports: dict[str, list[list[int]]] = {}
         self.terminals: dict[str, EngineCoreOutput] = {}
@@ -2065,7 +2067,7 @@ tokens whether the stub reads positions or not."""
 
 def _run_row_inputs(
     async_scheduling: bool, reads_positions: bool
-) -> tuple[_CoreDriver, tuple[int, int], int]:
+) -> tuple[_CoreDriver, tuple[int, ...], int]:
     """Stream `ROW_INPUTS`, all sent before the first step, and return the
     driver, the stream's page once every row has reported, and the vocabulary
     size."""
@@ -2227,7 +2229,7 @@ def test_rows_after_a_failed_row_change_neither_the_page_nor_the_outputs():
                 row_counts.append(len(model_runner_output.sampled_token_ids[index]))
             return update_from_output(scheduler_output, model_runner_output)
 
-        driver.scheduler.update_from_output = recording_update
+        driver.scheduler.update_from_output = recording_update  # type: ignore[method-assign]
         driver.open("s", FAIL_INPUTS)
         driver.run_until(lambda: "s" in driver.terminals)
         driver.run_until_idle()

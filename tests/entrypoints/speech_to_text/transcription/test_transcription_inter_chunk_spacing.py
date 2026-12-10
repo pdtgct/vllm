@@ -24,7 +24,7 @@ from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.engine.protocol import StreamingInput
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse, OpenAIBaseModel
 from vllm.entrypoints.speech_to_text.base.serving import (
     SpeechToTextBaseServing,
     asr_inter_chunk_separator,
@@ -415,7 +415,7 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
 # --- Integration: input-driven model, one stream per file --------------------
 
 _BASE_SERVING = "vllm.entrypoints.speech_to_text.base.serving"
-_ROUTES: dict[type[SpeechToTextBaseServing], tuple[type, str]] = {
+_ROUTES: dict[type[SpeechToTextBaseServing], tuple[type[OpenAIBaseModel], str]] = {
     OpenAIServingTranscription: (TranscriptionRequest, "create_transcription"),
     OpenAIServingTranslation: (TranslationRequest, "create_translation"),
 }

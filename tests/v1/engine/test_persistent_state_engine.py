@@ -15,7 +15,6 @@ streams.
 import asyncio
 import json
 import queue
-import re
 from collections import deque
 from collections.abc import Mapping
 from http import HTTPStatus
@@ -24,6 +23,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import regex as re
 import torch
 
 import vllm.v1.engine.async_llm as async_llm_module

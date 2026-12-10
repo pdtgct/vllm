@@ -99,7 +99,7 @@ STREAM_REFUSALS = [
 
 STREAM_REFUSAL_IDS = [field for field, _ in STREAM_REFUSALS]
 
-CLIENT_OWNED = [
+CLIENT_OWNED: list[dict[str, object]] = [
     dict(n=2),
     dict(stop=["."]),
     dict(output_kind=RequestOutputKind.FINAL_ONLY),

@@ -854,6 +854,7 @@ def test_delivery_replaces_the_streams_encoder_cache_features(monkeypatch):
     with pytest.raises(_StopBeforeBatch):
         runner.execute_model(_delivery(delivered))
 
+    assert runner.encoder_cache is not None
     assert runner.encoder_cache.mm_features["s"] == delivered
 
 

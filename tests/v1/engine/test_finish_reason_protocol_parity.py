@@ -11,6 +11,7 @@ copies change together.
 
 import ast
 from pathlib import Path
+from typing import cast
 
 import msgspec
 import pytest
@@ -50,7 +51,7 @@ def _fixture_members(source: str) -> dict[str, int]:
         if isinstance(node, ast.ClassDef) and node.name == "FinishReason"
     )
     return {
-        statement.targets[0].id: ast.literal_eval(statement.value)
+        cast(ast.Name, statement.targets[0]).id: ast.literal_eval(statement.value)
         for statement in enum.body
         if isinstance(statement, ast.Assign)
     }
