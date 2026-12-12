@@ -8,6 +8,7 @@ and feeds none of the row's tokens back. `Scheduler` mixes in
 """
 
 import itertools
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
@@ -34,8 +35,8 @@ logger = init_logger(__name__)
 
 class InputStep:
     """The budgets and scheduled requests of the step `Scheduler.schedule`
-    builds, as the input-driven mode reads and updates them, and the inputs
-    the step leaves for the deferred queue. The scheduler reuses one."""
+    builds, as the input-driven mode reads and updates them. The scheduler
+    reuses one."""
 
     __slots__ = (
         "token_budget",
@@ -49,9 +50,6 @@ class InputStep:
         "req_to_new_blocks",
         "num_scheduled_tokens",
         "scheduled_encoder_inputs",
-        "found_short",
-        "serviced",
-        "running_not_reached",
     )
 
     def __init__(self) -> None:
@@ -67,12 +65,6 @@ class InputStep:
         self.req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         self.num_scheduled_tokens: dict[str, int] = {}
         self.scheduled_encoder_inputs: dict[str, list[int]] = {}
-        # Inputs the step examined and found a budget short for, the requests
-        # the deferred queue's service scheduled, and the running requests
-        # that the step stopped on an exhausted budget before.
-        self.found_short: list[Request] = []
-        self.serviced: set[Request] = set()
-        self.running_not_reached: list[Request] = []
 
     def begin(
         self,
@@ -100,9 +92,6 @@ class InputStep:
         self.req_to_new_blocks = req_to_new_blocks
         self.num_scheduled_tokens = num_scheduled_tokens
         self.scheduled_encoder_inputs = scheduled_encoder_inputs
-        self.found_short.clear()
-        self.serviced.clear()
-        self.running_not_reached.clear()
 
     def end(self) -> None:
         """Drop the step's requests once `Scheduler.schedule` no longer needs
@@ -113,15 +102,12 @@ class InputStep:
         self.req_to_new_blocks = {}
         self.num_scheduled_tokens = {}
         self.scheduled_encoder_inputs = {}
-        self.found_short.clear()
-        self.serviced.clear()
-        self.running_not_reached.clear()
 
 
 class InputDrivenSchedulerMixin:
     """The `Scheduler` methods of the input-driven stream mode: the arrival
-    checks and queue of a stream's inputs, whole-input scheduling with the
-    deferred queue, promotion, and the end of each row."""
+    checks and queue of a stream's inputs, the walk that schedules each input
+    whole in precedence order, promotion, and the end of each row."""
 
     # Provided by `Scheduler`.
     input_driven: bool
@@ -137,7 +123,6 @@ class InputDrivenSchedulerMixin:
     num_sampled_tokens_per_step: int
     num_lookahead_tokens: int
     scheduler_reserve_full_isl: bool
-    current_step: int
     policy: SchedulingPolicy
     _pause_state: PauseState
     encoder_cache_manager: EncoderCacheManager
@@ -151,7 +136,8 @@ class InputDrivenSchedulerMixin:
     num_waiting_for_streaming_input: int
     ended_state_streams: list[tuple[Request, RequestError | None]]
     refused_requests: list[tuple[Request, RequestError]]
-    deferred_inputs: dict[Request, tuple[int, int, float]]
+    deferred_inputs: dict[Request, None]
+    kv_allocation_error_reqs: dict[str, RequestError]
     _try_schedule_encoder_inputs: Callable[
         [Request, int, int, int], tuple[list[int], int, int, list[int], list[int]]
     ]
@@ -370,41 +356,28 @@ class InputDrivenSchedulerMixin:
         if stream is not None and stream.resumable and self._end_entry(stream) is None:
             self._queue_entry(stream, StreamEnd(status, error, mm_cache_miss_hashes))
 
-    def _deferred_input_eligible(self, request: Request) -> bool:
+    def _input_eligible(self, request: Request) -> bool:
         """Whether no gate other than a budget holds back the input of
-        `request` in this step: a running stream's held input, or a waiting
-        first input or plain request."""
+        `request` where the walk reaches it: a running stream's held input,
+        or a waiting first input or plain request."""
         # @spec PSTATE-INPUT-015
+        if request.request_id in self.kv_allocation_error_reqs:
+            return False
         if request.status == RequestStatus.RUNNING:
             return self._pause_state != PauseState.PAUSED_ALL
         if self._pause_state != PauseState.UNPAUSED:
             return False
-        # A first input converts its admission's reservation.
-        num_active = (
+        # A first input converts its admission's reservation; a plain request
+        # needs a free row.
+        num_row_holders = (
             len(self.running)
             + self.num_waiting_for_streaming_input
             + len(self.resumed_streaming_sessions)
         )
         return (
             request in self.resumed_streaming_sessions
-            or num_active < self.max_num_active_reqs
+            or num_row_holders < self.max_num_active_reqs
         )
-
-    def _defer_inputs(self, requests: Iterable[Request]) -> None:
-        """Add to the deferred queue the inputs of `requests` it does not
-        hold, behind those it holds, in arrival order; the priority policy
-        orders it by priority first."""
-        # @spec PSTATE-INPUT-011 PSTATE-INPUT-012 PSTATE-INPUT-017
-        for request in sorted(requests, key=lambda r: r.arrival_time):
-            if request not in self.deferred_inputs:
-                priority = (
-                    request.priority if self.policy == SchedulingPolicy.PRIORITY else 0
-                )
-                self.deferred_inputs[request] = (
-                    priority,
-                    self.current_step,
-                    request.arrival_time,
-                )
 
     def _promote_input(self, request: Request) -> None:
         """Make the head of an input-driven request's queue its held input once
@@ -450,65 +423,58 @@ class InputDrivenSchedulerMixin:
         if self.state_reads_positions:
             request.position_offset += num_replaced - 1
 
-    def _schedule_held_inputs(self, step: InputStep) -> None:
-        """Serve the deferred queue, then schedule the held input of each
-        running request, within the budgets of `step`."""
-        if self.deferred_inputs and self._pause_state != PauseState.PAUSED_ALL:
-            # @spec PSTATE-INPUT-013 PSTATE-INPUT-015 PSTATE-INPUT-016
-            # @spec PSTATE-INPUT-017
-            for request in sorted(
-                self.deferred_inputs, key=self.deferred_inputs.__getitem__
-            ):
-                if not self._deferred_input_eligible(request):
-                    continue
-                scheduled = self._schedule_input(request, step)
-                if scheduled is False:
-                    break
-                if scheduled:
-                    del self.deferred_inputs[request]
-                    step.serviced.add(request)
+    def _schedule_inputs(self, step: InputStep) -> None:
+        """Walk the inputs that requests hold, in precedence order, within the
+        budgets of `step`: the deferred inputs, then the held inputs of the
+        other running streams in the order of `running`, then the inputs of
+        the other requests in the waiting queue in its order.
 
-        req_index = 0
-        stopped_on_budget = True
-        while req_index < len(self.running) and step.token_budget > 0:
-            request = self.running[req_index]
-            if step.input_budget <= step.draft_slots:
-                break
-            # @spec PSTATE-ASYNC-007 PSTATE-INPUT-014: no length hold-back or
-            # barrier; a request with a deferred input or served this step is
-            # passed over.
-            if (
-                request in step.serviced
-                or request in self.deferred_inputs
-                or not self._holds_input(request)
-            ):
-                req_index += 1
+        The walk passes over an input that is not eligible, schedules whole
+        each eligible input that fits and stops at the first eligible input
+        that does not fit. The eligible inputs it leaves unscheduled are
+        deferred and take their place among deferred inputs in precedence
+        order.
+        """
+        # @spec PSTATE-INPUT-011 PSTATE-INPUT-032 PSTATE-INPUT-016
+        # @spec PSTATE-ASYNC-007 PSTATE-DECL-038
+        deferred = self.deferred_inputs
+        # The groups are fixed before the walk, which visits each request once.
+        walk = itertools.chain(
+            list(deferred),
+            [r for r in self.running if r not in deferred and self._holds_input(r)],
+            [r for r in self.waiting if r not in deferred and self._holds_input(r)],
+        )
+        left: list[Request] = []
+        for request in walk:
+            if not self._input_eligible(request):
                 continue
-            scheduled = self._schedule_input(request, step)
-            if scheduled is None:
-                # @spec PSTATE-PRES-001: never preempted; it waits.
-                stopped_on_budget = False
-                break
-            if not scheduled:
-                step.found_short.append(request)
-            req_index += 1
-        if stopped_on_budget:
-            step.running_not_reached.extend(
-                itertools.islice(self.running, req_index, None)
-            )
+            if left or not self._schedule_input(request, step):
+                left.append(request)
+            else:
+                deferred.pop(request, None)
+        if step.new_reqs:
+            self.waiting.remove_requests(step.new_reqs)
+        if new := [r for r in left if r not in deferred]:
+            deferred.update(dict.fromkeys(new))
+            if self.policy == SchedulingPolicy.PRIORITY:
+                # The sort is stable: equal priorities keep their order.
+                self.deferred_inputs = dict.fromkeys(
+                    sorted(deferred, key=lambda r: r.priority)
+                )
 
-    def _schedule_input(self, request: Request, step: InputStep) -> bool | None:
-        """Schedule the input an input-driven request holds whole: the held
-        input of a running stream, or a first input or a plain request
-        admitted from the waiting queue.
+    def _schedule_input(self, request: Request, step: InputStep) -> bool:
+        """Schedule whole the input an input-driven request holds: the held
+        input of a running stream, or a first input or a plain request that
+        it admits from the waiting queue, which `_schedule_inputs` then
+        removes from the queue.
 
         Returns:
-            True if scheduled, False if a budget is short, and None if the KV
-            cache has no room.
+            Whether the input fits the step. An input that fits but whose KV
+            allocation fails is not scheduled, and its request is recorded in
+            `kv_allocation_error_reqs`.
 
         """
-        # @spec PSTATE-INPUT-007 PSTATE-INPUT-008 PSTATE-INPUT-009
-        # @spec PSTATE-INPUT-010 PSTATE-INPUT-027
+        # @spec PSTATE-INPUT-007 PSTATE-INPUT-027 PSTATE-INPUT-033
         num_new_tokens = request.num_tokens - request.num_computed_tokens
         # Whole or not at all; the arrival check keeps every input within
         # the position clamp.
@@ -520,7 +486,12 @@ class InputDrivenSchedulerMixin:
         external_load_encoder_input: list[int] = []
         duplicate_encoder_inputs: list[int] = []
         new_encoder_compute_budget = step.encoder_compute_budget
+        evictable: OrderedDict[str, int] = OrderedDict()
+        num_evicted = 0
         if request.has_encoder_inputs:
+            if not self.is_encoder_decoder:
+                evictable = self.encoder_cache_manager.freeable.copy()
+                num_evicted = len(self.encoder_cache_manager.freed)
             (
                 encoder_inputs_to_schedule,
                 num_encoded_tokens,
@@ -535,9 +506,7 @@ class InputDrivenSchedulerMixin:
                 step.encoder_compute_budget,
             )
             if num_encoded_tokens != num_new_tokens:
-                # Keep none of the attempt's encoder cache references.
-                if not self.is_encoder_decoder:
-                    self.encoder_cache_manager.free(request)
+                self._undo_encoder_selection(request, evictable, num_evicted)
                 return False
         num_encoder_tokens = 0
         if self.is_encoder_decoder and encoder_inputs_to_schedule:
@@ -553,9 +522,23 @@ class InputDrivenSchedulerMixin:
             has_scheduled_reqs=bool(self.running),
         )
         if new_blocks is None:
-            if request.has_encoder_inputs and not self.is_encoder_decoder:
-                self.encoder_cache_manager.free(request)
-            return None
+            # @spec PSTATE-FAIL-016 PSTATE-PRES-001: a broken invariant, not a
+            # shortage that a later step relieves, so the request is neither
+            # deferred nor preempted; the next update ends it.
+            if request.has_encoder_inputs:
+                self._undo_encoder_selection(request, evictable, num_evicted)
+            logger.error(
+                "Request %s: the KV cache could not allocate the slots of an "
+                "input that fits the step; ending the request.",
+                request.request_id,
+            )
+            self.kv_allocation_error_reqs[request.request_id] = RequestError(
+                code="kv_allocation_failed",
+                message="The KV cache could not allocate the slots of the "
+                "request's input",
+                retryable=False,
+            )
+            return True
 
         request_id = request.request_id
         if request.status == RequestStatus.RUNNING:
@@ -563,7 +546,6 @@ class InputDrivenSchedulerMixin:
             step.req_to_new_blocks[request_id] = new_blocks
         else:
             # Admitted as the waiting loop admits a request.
-            self.waiting.remove_request(request)
             self.deferred_waiting.discard(request)
             self.resumed_streaming_sessions.discard(request)
             self.running.append(request)
@@ -599,39 +581,36 @@ class InputDrivenSchedulerMixin:
             )
         return True
 
-    def _defer_step_inputs(
-        self, step: InputStep, waiting_stopped_on_budget: bool
+    def _undo_encoder_selection(
+        self, request: Request, evictable: OrderedDict[str, int], num_evicted: int
     ) -> None:
-        """Add the inputs `step` left unscheduled for a budget to the deferred
-        queue, in arrival order, before promotion runs, and end `step`.
+        """Keep nothing of an encoder selection for `request` that the step
+        does not schedule: release the cache entries it referenced and restore,
+        in their places, the unreferenced entries it evicted.
 
         Args:
-            step: The step `Scheduler.schedule` built.
-            waiting_stopped_on_budget: Whether the waiting loop stopped on an
-                exhausted budget or at a head that does not fit, before the
-                inputs behind it.
+            request: The request whose input the selection was for.
+            evictable: The encoder cache's unreferenced entries before the
+                selection.
+            num_evicted: The length of the cache's evicted list before the
+                selection.
 
         """
-        # @spec PSTATE-INPUT-011 PSTATE-INPUT-012
-        found_short = step.found_short
-        if waiting_stopped_on_budget:
-            found_short.extend(
-                r
-                for r in self.waiting
-                if r.status == RequestStatus.WAITING
-                and self._deferred_input_eligible(r)
-            )
-        found_short.extend(
-            r
-            for r in step.running_not_reached
-            if self._holds_input(r) and self._deferred_input_eligible(r)
-        )
-        self._defer_inputs(
-            r
-            for r in found_short
-            if r not in step.serviced and r.request_id not in step.num_scheduled_tokens
-        )
-        step.end()
+        if self.is_encoder_decoder:
+            # Its selection references and evicts nothing.
+            return
+        manager = self.encoder_cache_manager
+        manager.free(request)
+        evicted = manager.freed[num_evicted:]
+        del manager.freed[num_evicted:]
+        # Eviction takes the oldest entries first, so they return to the front.
+        for mm_hash in reversed(evicted):
+            num_embeds = evictable[mm_hash]
+            manager.cached[mm_hash] = set()
+            manager.num_embeds_by_hash[mm_hash] = num_embeds
+            manager.num_free_slots -= num_embeds
+            manager.freeable[mm_hash] = num_embeds
+            manager.freeable.move_to_end(mm_hash, last=False)
 
     def _encoder_inputs_freed_at_schedule(self) -> bool:
         """Whether the model is an input-driven encoder-decoder model. The step

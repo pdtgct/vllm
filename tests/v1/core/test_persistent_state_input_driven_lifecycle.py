@@ -31,6 +31,7 @@ from .test_persistent_state_scheduler import (
     admission_request,
     close,
     encoder_decoder,
+    fail_allocation,
     free_blocks,
     make_scheduler,
     new_request_data,
@@ -719,6 +720,105 @@ def test_failure_collected_for_a_row_in_flight_ends_only_its_stream(monkeypatch)
     assert [r.new_token_ids for r in reports(first_outputs, "healthy")] == [[21]]
     assert [r.new_token_ids for r in reports(second_outputs, "healthy")] == [[22]]
     assert not healthy.is_finished()
+
+
+# @spec PSTATE-FAIL-016 PSTATE-REPORT-012
+def test_allocation_failure_ends_a_plain_request_with_one_output(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, facts=INPUT_DRIVEN_FACTS)
+    request = plain_request("p")
+    scheduler.add_request(request)
+    fail_allocation(monkeypatch, scheduler, "p")
+
+    output, outputs = rows_step(scheduler)
+
+    assert "p" not in output.num_scheduled_tokens
+    assert request.status == RequestStatus.FINISHED_ERROR
+    [ending] = outputs_for(outputs, "p")
+    assert (ending.finish_reason, ending.terminal) == (FinishReason.ERROR, False)
+    assert ending.error is not None
+    assert ending.error.code == "kv_allocation_failed"
+    assert scheduler.get_request_counts() == (0, 0)
+
+
+# @spec PSTATE-FAIL-016 PSTATE-ADMIT-014
+def test_abort_before_the_update_fixes_the_outcome_of_a_failed_allocation(
+    monkeypatch,
+):
+    """The allocations of both streams' first inputs fail in one step.
+    `aborted` is aborted before the step's update, which ends only `failed`
+    with the allocation error."""
+    scheduler = make_scheduler(monkeypatch, facts=INPUT_DRIVEN_FACTS)
+    aborted = open_input_driven(scheduler, "aborted", 4)
+    failed = open_input_driven(scheduler, "failed", 4)
+    fail_allocation(monkeypatch, scheduler, "aborted", "failed")
+    output = scheduler.schedule()
+    scheduler.finish_requests("aborted", RequestStatus.FINISHED_ABORTED)
+
+    outputs = collect(scheduler, output, {})
+
+    assert aborted.status == RequestStatus.FINISHED_ABORTED
+    assert not outputs_for(outputs, "aborted")
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    ending = terminal_output(outputs, "failed")
+    assert ending.error is not None
+    assert ending.error.code == "kv_allocation_failed"
+
+
+# @spec PSTATE-FAIL-016 PSTATE-ADMIT-014 PSTATE-INPUT-015
+@pytest.mark.parametrize(
+    ("row", "flags"),
+    [
+        ([11], {}),
+        ([11, EOS], {}),
+        ([11], {"failed": {"s"}}),
+        ([11], {"overflow": {"s"}}),
+    ],
+    ids=["token", "stop", "failed", "row_bound_exceeded"],
+)
+def test_allocation_failure_drops_the_row_its_ending_update_collects(
+    monkeypatch, row, flags
+):
+    """Under async scheduling `s`'s first row is in flight when the allocation
+    of its second input fails. That input's image, which the first input left
+    in the encoder cache, is a cache hit that the attempt references. `s` is
+    not tried again and keeps no encoder-cache reference, and the next update
+    ends it with the allocation error before it reads the row, whose tokens,
+    stop, failure or overflow publish nothing."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model="llava-hf/llava-1.5-7b-hf",
+        async_scheduling=True,
+    )
+    inputs = [
+        update(
+            "s",
+            5,
+            mm_hashes_list=[["image"]],
+            mm_positions=[[PlaceholderRange(offset=1, length=3)]],
+        )
+        for _ in range(2)
+    ]
+    request = open_input_driven(scheduler, "s", *inputs)
+    first = scheduler.schedule()
+    failing = fail_allocation(monkeypatch, scheduler, "s")
+    second = scheduler.schedule()
+    failing.clear()
+    third = scheduler.schedule()
+    assert "s" in first.num_scheduled_tokens
+    assert "s" not in second.num_scheduled_tokens
+    assert "s" not in third.num_scheduled_tokens
+    assert not scheduler.encoder_cache_manager.get_cached_input_ids(request)
+
+    outputs = collect(scheduler, first, {"s": row}, **flags)
+
+    assert request.status == RequestStatus.FINISHED_ERROR
+    [ending] = outputs_for(outputs, "s")
+    assert (ending.terminal, ending.new_token_ids) == (True, [])
+    assert ending.error is not None
+    assert ending.error.code == "kv_allocation_failed"
+    for later in (second, third):
+        assert not outputs_for(collect(scheduler, later, {}), "s")
 
 
 # Page reuse

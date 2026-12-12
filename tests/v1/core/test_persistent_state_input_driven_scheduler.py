@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler input path of input-driven streams: arrival, promotion, delivery,
-bookkeeping, budgets and the deferred queue.
+bookkeeping, budgets and the precedence order.
 
 An input-driven model declares `persistent_state_stream_mode = "input_driven"`.
 Its stream stays resident, takes each input whole in place of the previous one
-and never feeds an emitted token back as input. Reports, stops, failures, ends
-and the idle state are in `test_persistent_state_input_driven_lifecycle.py`.
+and never feeds an emitted token back as input. Each step schedules the inputs
+that requests hold in precedence order, the deferred inputs first, and stops at
+the first eligible input that does not fit. Reports, stops, failures, ends and
+the idle state are in `test_persistent_state_input_driven_lifecycle.py`.
 """
 
+import gc
+import logging
+import weakref
 from collections import deque
 
 import pytest
 
 import vllm.v1.core.sched.scheduler as scheduler_module
+from vllm.logger import _print_warning_once
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import (
     RequestOutputKind,
@@ -21,7 +27,7 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreEventType, FinishReason
 from vllm.v1.request import Request, RequestStatus
 
 from .persistent_state_history import (
@@ -45,6 +51,7 @@ from .test_persistent_state_scheduler import (
     admission_request,
     close,
     encoder_decoder,
+    fail_allocation,
     free_blocks,
     make_scheduler,
     new_request_data,
@@ -57,6 +64,7 @@ from .test_persistent_state_scheduler import (
     stream_input,
     terminal_output,
     update,
+    with_audio,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -89,21 +97,6 @@ def with_images(
         mm_positions=[[PlaceholderRange(offset=o, length=n) for _, o, n in images]],
         **kwargs,
     )
-
-
-def with_audio(req_id: str, identifier: str, num_embeds: int, **kwargs) -> Request:
-    """`stream_input` of four tokens for an encoder-decoder model whose one audio
-    item, at position 0, takes `num_embeds` encoder-cache slots."""
-    request = stream_input(
-        req_id,
-        4,
-        mm_hashes_list=[[identifier]],
-        mm_positions=[[PlaceholderRange(offset=0, length=num_embeds)]],
-        **kwargs,
-    )
-    for feature in request.mm_features:
-        feature.modality = "audio"
-    return request
 
 
 def with_params(request: Request, **fields) -> Request:
@@ -357,32 +350,36 @@ def test_each_input_reaches_the_model_once_in_order(monkeypatch, async_schedulin
     assert "s" not in scheduler.schedule().num_scheduled_tokens
 
 
-# @spec PSTATE-ASYNC-008 PSTATE-PRES-001
-def test_allocation_failure_neither_preempts_nor_repeats_the_held_input(
-    monkeypatch,
+# @spec PSTATE-FAIL-016 PSTATE-INPUT-007 PSTATE-INPUT-011 PSTATE-ASYNC-008
+# @spec PSTATE-PRES-001
+def test_allocation_failure_ends_the_request_and_the_step_continues(
+    monkeypatch, caplog_vllm
 ):
+    """The KV allocation of `starved`'s held input fails although the input
+    fits. The step schedules `b`'s input behind it and preempts nothing, and
+    the step's update ends `starved` with an error that is not retryable."""
     scheduler = input_driven(monkeypatch)
-    request = open_input_driven(scheduler, "s", 3, 2)
-    rows_step(scheduler)
-    allocate = scheduler.kv_cache_manager.allocate_slots
-    failing = True
+    idle_streams(scheduler, "starved", "b")
+    send(scheduler, "starved", 3, 2)
+    send(scheduler, "b", 4)
+    request = scheduler.requests["starved"]
+    fail_allocation(monkeypatch, scheduler, "starved")
 
-    def allocate_slots(*args, **kwargs):
-        return None if failing else allocate(*args, **kwargs)
+    output, outputs = rows_step(scheduler, {"b": [TOKEN]})
 
-    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", allocate_slots)
-
-    output, _ = rows_step(scheduler)
+    assert output.num_scheduled_tokens == {"b": 4}
     assert not output.preempted_req_ids
-    assert not request.is_finished()
-    scheduled = [output.num_scheduled_tokens.get("s")]
-    failing = False
-    for _ in range(2):
-        output, _ = rows_step(scheduler)
-        assert not output.preempted_req_ids
-        scheduled.append(output.num_scheduled_tokens.get("s"))
-
-    assert [n for n in scheduled if n is not None] == [2]
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert "starved" not in scheduler.requests
+    ending = terminal_output(outputs, "starved")
+    assert (ending.finish_reason, ending.new_token_ids) == (FinishReason.ERROR, [])
+    assert ending.error is not None
+    assert ending.error.code == "kv_allocation_failed"
+    assert not ending.error.retryable
+    assert any(
+        r.levelno == logging.ERROR and "starved" in r.getMessage()
+        for r in caplog_vllm.records
+    )
 
 
 # @spec PSTATE-ASYNC-008 PSTATE-DECL-021
@@ -556,10 +553,10 @@ def test_input_driven_scheduler_request_history_stays_bounded_over_many_inputs(
     _check_bounded(sizes)
 
 
-# Budgets and deferral
+# Budgets and the precedence order
 
 
-# @spec PSTATE-INPUT-008
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-007
 def test_held_input_that_fits_the_remaining_budget_runs_whole(monkeypatch):
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
@@ -569,7 +566,7 @@ def test_held_input_that_fits_the_remaining_budget_runs_whole(monkeypatch):
     assert schedules(scheduler, 1) == [{"a": 10, "b": BUDGET - 10}]
 
 
-# @spec PSTATE-INPUT-008 PSTATE-INPUT-026 PSTATE-TURN-010
+# @spec PSTATE-INPUT-007 PSTATE-INPUT-026 PSTATE-TURN-010
 def test_input_reaching_the_position_limit_runs_whole(monkeypatch):
     """With positions read, inputs of 30 and 33 tokens reach the last position
     the clamp admits with one sampled token."""
@@ -581,7 +578,7 @@ def test_input_reaching_the_position_limit_runs_whole(monkeypatch):
     assert request.position_offset == 30 - 1
 
 
-# @spec PSTATE-INPUT-009 PSTATE-ADMIT-029
+# @spec PSTATE-INPUT-032 PSTATE-INPUT-007 PSTATE-ADMIT-029
 def test_held_input_that_does_not_fit_is_deferred_whole(monkeypatch):
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
@@ -602,39 +599,26 @@ def test_held_input_that_does_not_fit_is_deferred_whole(monkeypatch):
     assert schedules(scheduler, 1) == [{"b": 7}]
 
 
-STEP_CONTAINERS = (
-    "new_reqs",
-    "running_reqs",
-    "req_to_new_blocks",
-    "num_scheduled_tokens",
-    "scheduled_encoder_inputs",
-    "found_short",
-    "serviced",
-    "running_not_reached",
-)
-"""The fields of the scheduler's `InputStep` that hold a step's requests."""
-
-
 # @spec PSTATE-HIST-012
-def test_step_record_holds_no_request_once_schedule_returns(monkeypatch):
-    """`a`'s input runs and `b`'s is found short in the first step, and the
-    deferred queue's service runs `b`'s in the second. Once each `schedule`
-    returns, the scheduler's step record holds none of that step's requests,
-    block lists or counts, so it keeps no ended stream alive while the engine
-    is idle."""
+def test_scheduler_keeps_no_aborted_stream_alive(monkeypatch):
+    """`a`'s input runs and `b`'s is deferred in the first step, and `b`'s runs
+    in the second. Once both streams are aborted, nothing the scheduler keeps
+    from those steps refers to either request, so it keeps no ended stream
+    alive while the engine is idle."""
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
     send(scheduler, "a", 10)
     send(scheduler, "b", [1] * 7)
+    streams = [weakref.ref(scheduler.requests[req_id]) for req_id in ("a", "b")]
+    assert schedules(scheduler, 2) == [{"a": 10}, {"b": 7}]
 
-    for scheduled in ({"a": 10}, {"b": 7}):
-        output, _ = rows_step(scheduler)
-        assert output.num_scheduled_tokens == scheduled
-        step = scheduler._input_step
-        assert [name for name in STEP_CONTAINERS if getattr(step, name)] == []
+    scheduler.finish_requests(("a", "b"), RequestStatus.FINISHED_ABORTED)
+    gc.collect()
+
+    assert [stream() for stream in streams] == [None, None]
 
 
-# @spec PSTATE-INPUT-008 PSTATE-INPUT-009
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
 def test_held_input_beyond_the_remaining_input_budget_is_deferred_whole(
     monkeypatch,
 ):
@@ -665,11 +649,12 @@ def test_held_input_beyond_the_remaining_input_budget_is_deferred_whole(
     assert schedules(scheduler, 1) == [{"b": 40}]
 
 
-# @spec PSTATE-INPUT-009 PSTATE-INPUT-008
-def test_deferred_input_keeps_none_of_its_encoder_selection(monkeypatch):
-    """`s`'s first image fits the encoder cache that `q` leaves and its second
-    does not, so `s` is deferred whole; `r`'s image then fits only if `s` kept
-    no part of the cache."""
+# @spec PSTATE-INPUT-007 PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch):
+    """`s`'s first image fits the encoder cache that `q`'s leaves and its
+    second does not, so the step stops at `s` and leaves `r`, which it does not
+    reach, for the next step. The attempt keeps no part of the cache, which
+    holds `q`'s image alone; the next step runs `s` and then `r`."""
     scheduler = input_driven(
         monkeypatch,
         model=LLAVA,
@@ -677,7 +662,8 @@ def test_deferred_input_keeps_none_of_its_encoder_selection(monkeypatch):
         encoder_cache_size=ENCODER_CACHE,
         **LARGE,
     )
-    assert scheduler.encoder_cache_manager.cache_size == ENCODER_CACHE
+    manager = scheduler.encoder_cache_manager
+    assert manager.cache_size == ENCODER_CACHE
     idle_streams(scheduler, "q", "s")
     scheduler.add_request(
         with_images("q", 400, ("q-image", 10, 350), continuation=True)
@@ -690,19 +676,82 @@ def test_deferred_input_keeps_none_of_its_encoder_selection(monkeypatch):
     scheduler.add_request(with_images("r", 210, ("r-image", 5, 200), resumable=False))
     request = scheduler.requests["s"]
 
-    output = scheduler.schedule()
+    first = scheduler.schedule()
 
-    assert output.num_scheduled_tokens == {"q": 400, "r": 210}
-    assert output.scheduled_encoder_inputs == {"q": [0], "r": [0]}
+    assert first.num_scheduled_tokens == {"q": 400}
+    assert first.scheduled_encoder_inputs == {"q": [0]}
     assert request.num_computed_tokens == 1
     assert request.num_tokens == 1 + 310
-    assert not scheduler.encoder_cache_manager.get_cached_input_ids(request)
+    assert not manager.get_cached_input_ids(request)
+    assert set(manager.cached) == {"q-image"}
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {"s": 310, "r": 210}
+    assert second.scheduled_encoder_inputs == {"s": [0, 1], "r": [0]}
 
 
-# @spec PSTATE-INPUT-010
+# @spec PSTATE-INPUT-007
+def test_input_that_does_not_fit_evicts_no_encoder_cache_entry(monkeypatch):
+    """`p`'s image leaves a 350-slot entry that no request references. `q`'s
+    image takes 200 of the 250 free slots; `s`'s first image fits only by
+    evicting `p`'s entry and its second does not fit even then, so the step
+    leaves `s` unscheduled and keeps `p`'s entry."""
+    scheduler = input_driven(
+        monkeypatch,
+        model=LLAVA,
+        max_num_seqs=3,
+        encoder_cache_size=ENCODER_CACHE,
+        **LARGE,
+    )
+    manager = scheduler.encoder_cache_manager
+    image = with_images("p", 360, ("p-image", 5, 350), continuation=True)
+    open_input_driven(scheduler, "p", image)
+    idle_streams(scheduler, "q", "s")
+    assert "p-image" in manager.cached
+    scheduler.add_request(with_images("q", 210, ("q-image", 5, 200), continuation=True))
+    scheduler.add_request(
+        with_images(
+            "s", 470, ("s-first", 5, 150), ("s-second", 160, 300), continuation=True
+        )
+    )
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"q": 210}
+    assert "p-image" in manager.cached
+
+
+# @spec PSTATE-INPUT-011 PSTATE-END-001
+def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
+    """`p`'s and `q`'s images leave 50 slots of the cache unused once their
+    step has released them; `r`'s image of 500 slots fits the next step,
+    because the cache counts an entry that no request references as free."""
+    scheduler = input_driven(
+        monkeypatch,
+        model=LLAVA,
+        max_num_seqs=3,
+        encoder_cache_size=ENCODER_CACHE,
+        **LARGE,
+    )
+    manager = scheduler.encoder_cache_manager
+    for req_id, num_tokens, size in (("p", 400, 350), ("q", 300, 200), ("r", 510, 500)):
+        image = with_images(
+            req_id, num_tokens, (f"{req_id}-image", 5, size), continuation=True
+        )
+        open_input_driven(scheduler, req_id, image)
+
+    first, _ = rows_step(scheduler)
+    assert first.num_scheduled_tokens == {"p": 400, "q": 300}
+    assert manager.num_free_slots == ENCODER_CACHE - 350 - 200
+    second, _ = rows_step(scheduler)
+
+    assert second.num_scheduled_tokens == {"r": 510}
+    assert second.scheduled_encoder_inputs == {"r": [0]}
+
+
+# @spec PSTATE-INPUT-007
 def test_first_input_is_never_chunked(monkeypatch):
-    """Passes on the base: the waiting loop schedules a prompt whole or not at
-    all while chunked prefill is off."""
+    """`b`'s first input does not fit the budget `a`'s leaves; it runs whole
+    in the next step."""
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     open_input_driven(scheduler, "a", 10)
     open_input_driven(scheduler, "b", 10)
@@ -710,10 +759,50 @@ def test_first_input_is_never_chunked(monkeypatch):
     assert schedules(scheduler, 2) == [{"a": 10}, {"b": 10}]
 
 
-# @spec PSTATE-INPUT-011 PSTATE-INPUT-013
-def test_input_found_short_runs_before_an_input_promoted_in_its_step(monkeypatch):
-    """`b` is examined and found short in the step whose
-    `_update_after_schedule` promotes `a`'s next input."""
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
+@pytest.mark.parametrize("behind", ["running", "waiting"])
+def test_no_input_behind_the_first_that_does_not_fit_runs_in_its_step(
+    monkeypatch, behind
+):
+    """`b`'s held input does not fit the budget `a`'s leaves. `c`'s, behind
+    `b` among the running streams or in the waiting queue, would fit, but the
+    step stops at `b` and `c` waits for the next step."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=3, max_num_scheduled_tokens=BUDGET
+    )
+    idle_streams(scheduler, "a", "b", *(["c"] if behind == "running" else []))
+    send(scheduler, "a", 10)
+    send(scheduler, "b", 10)
+    if behind == "running":
+        send(scheduler, "c", 4)
+    else:
+        open_input_driven(scheduler, "c", 4)
+
+    assert schedules(scheduler, 2) == [{"a": 10}, {"b": 10, "c": 4}]
+
+
+# @spec PSTATE-INPUT-032 PSTATE-INPUT-011
+def test_inputs_deferred_in_one_step_keep_the_order_the_step_met_them(monkeypatch):
+    """`b`'s input arrived before `a`'s, but `a` is ahead of `b` in `running`.
+    The step that `z` fills leaves both unscheduled, and `a`'s runs first."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=3, max_num_scheduled_tokens=BUDGET
+    )
+    idle_streams(scheduler, "z", "a", "b")
+    send(scheduler, "z", BUDGET)
+    late, early = update("a", 10), update("b", 10)
+    late.arrival_time = early.arrival_time + 1.0
+    for data in (late, early):
+        scheduler.add_request(data)
+    assert [r.request_id for r in scheduler.running] == ["z", "a", "b"]
+
+    assert schedules(scheduler, 3) == [{"z": BUDGET}, {"a": 10}, {"b": 10}]
+
+
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_deferred_input_runs_before_an_input_promoted_in_its_step(monkeypatch):
+    """`b`'s input does not fit in the step whose `_update_after_schedule`
+    promotes `a`'s next input; no step has left that input unscheduled."""
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
     send(scheduler, "a", 10, 10)
@@ -722,9 +811,9 @@ def test_input_found_short_runs_before_an_input_promoted_in_its_step(monkeypatch
     assert schedules(scheduler, 3) == [{"a": 10}, {"b": 7}, {"a": 10}]
 
 
-# @spec PSTATE-INPUT-011 PSTATE-INPUT-013
-def test_input_a_loop_stopped_before_runs_before_a_later_input(monkeypatch):
-    """`a` exhausts the token budget, so the running loop never reaches `b`."""
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_input_the_step_stops_at_runs_before_a_later_input(monkeypatch):
+    """`a` exhausts the token budget, so the step stops at `b`."""
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
     send(scheduler, "a", BUDGET, BUDGET)
@@ -733,12 +822,13 @@ def test_input_a_loop_stopped_before_runs_before_a_later_input(monkeypatch):
     assert schedules(scheduler, 3) == [{"a": BUDGET}, {"b": 4}, {"a": BUDGET}]
 
 
-# @spec PSTATE-INPUT-011 PSTATE-INPUT-013
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
 def test_first_inputs_behind_a_waiting_head_that_did_not_fit_run_first(
     monkeypatch,
 ):
     """`c`'s first input heads the waiting queue and does not fit; `d`'s behind
-    it would have. Both run in arrival order before `a`'s next input."""
+    it would have. Both run, in the order the step met them, before `a`'s next
+    input."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=3, max_num_scheduled_tokens=BUDGET
     )
@@ -750,7 +840,7 @@ def test_first_inputs_behind_a_waiting_head_that_did_not_fit_run_first(
     assert schedules(scheduler, 3) == [{"a": 10}, {"c": 10, "d": 4}, {"a": 10}]
 
 
-# @spec PSTATE-INPUT-012 PSTATE-INPUT-015
+# @spec PSTATE-INPUT-032 PSTATE-INPUT-015
 def test_deferred_entry_keeps_its_place_through_a_paused_step(monkeypatch):
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a", "b")
@@ -765,10 +855,8 @@ def test_deferred_entry_keeps_its_place_through_a_paused_step(monkeypatch):
     assert schedules(scheduler, 2) == [{"b": 7}, {"a": 10}]
 
 
-# @spec PSTATE-INPUT-013 PSTATE-INPUT-011
-def test_deferred_queue_service_stops_at_the_first_entry_that_does_not_fit(
-    monkeypatch,
-):
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_step_stops_at_the_first_deferred_input_that_does_not_fit(monkeypatch):
     """`r` would fit beside `p`, but `q` is ahead of it and does not."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=4, max_num_scheduled_tokens=BUDGET
@@ -785,7 +873,7 @@ def test_deferred_queue_service_stops_at_the_first_entry_that_does_not_fit(
     ]
 
 
-# @spec PSTATE-INPUT-014 PSTATE-INPUT-013
+# @spec PSTATE-INPUT-033 PSTATE-INPUT-032
 def test_first_input_served_from_the_deferred_queue_is_scheduled_once(
     monkeypatch,
 ):
@@ -805,14 +893,48 @@ def test_first_input_served_from_the_deferred_queue_is_scheduled_once(
     assert request.num_computed_tokens == 10
 
 
-# @spec PSTATE-INPUT-014 PSTATE-INPUT-013
-def test_request_behind_a_deferred_waiting_head_that_does_not_fit_runs(
+# @spec PSTATE-INPUT-033 PSTATE-INPUT-018 PSTATE-INPUT-027
+@pytest.mark.parametrize("deferred", [False, True], ids=["at_once", "deferred"])
+@pytest.mark.parametrize("plain", [False, True], ids=["first_input", "plain_request"])
+def test_request_scheduled_from_the_waiting_queue_runs_counted_once(
+    monkeypatch, plain, deferred
+):
+    """Whether or not an earlier step deferred it, the step that schedules a
+    first input or a plain request moves the request to `running`, records
+    its scheduled event and prefill statistics, and sends it to the worker as
+    a new request."""
+    scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
+    if deferred:
+        idle_streams(scheduler, "a")
+        send(scheduler, "a", BUDGET)
+    if plain:
+        request = stream_input("r", 10, resumable=False)
+        scheduler.add_request(request)
+    else:
+        request = open_input_driven(scheduler, "r", 10)
+    if deferred:
+        assert scheduler.schedule().num_scheduled_tokens == {"a": BUDGET}
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"r": 10}
+    assert request.status == RequestStatus.RUNNING
+    assert scheduler.running.count(request) == 1
+    assert scheduler.get_request_counts() == (len(scheduler.running), 0)
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["r"]
+    assert EngineCoreEventType.SCHEDULED in [e.type for e in request.events]
+    assert request.prefill_stats is not None
+    assert request.prefill_stats.num_prompt_tokens == 10
+
+
+# @spec PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_request_behind_a_deferred_input_that_does_not_fit_waits_for_it(
     monkeypatch,
 ):
     """`x`'s first input leaves 4 tokens of the budget, so `y`'s and then `p`'s
-    are deferred. In the next step `y`'s leaves 4 tokens, so the service stops
-    at `p`'s; `f`, which joined the waiting queue behind `p` after the first
-    step and has no deferred entry, fits those 4 tokens."""
+    are deferred. In the next step `y`'s leaves 4 tokens and the step stops at
+    `p`'s; `f`, which joined the waiting queue after the first step, would fit
+    those 4 tokens but runs behind `p`."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=4, max_num_scheduled_tokens=BUDGET
     )
@@ -821,10 +943,10 @@ def test_request_behind_a_deferred_waiting_head_that_does_not_fit_runs(
     assert schedules(scheduler, 1) == [{"x": BUDGET - 4}]
     open_input_driven(scheduler, "f", 4)
 
-    assert schedules(scheduler, 2) == [{"y": BUDGET - 4, "f": 4}, {"p": 10}]
+    assert schedules(scheduler, 2) == [{"y": BUDGET - 4}, {"p": 10, "f": 4}]
 
 
-# @spec PSTATE-INPUT-015 PSTATE-INPUT-012
+# @spec PSTATE-INPUT-015 PSTATE-INPUT-032
 def test_paused_new_passes_over_a_deferred_first_input(monkeypatch):
     """Under `PAUSED_NEW` running streams still run; the first input waits and
     keeps its place ahead of them."""
@@ -841,28 +963,44 @@ def test_paused_new_passes_over_a_deferred_first_input(monkeypatch):
     assert schedules(scheduler, 2) == [{"p": 10}, {"a": 10}]
 
 
-# @spec PSTATE-INPUT-015 PSTATE-INPUT-012
-def test_deferred_plain_request_waits_for_room_and_keeps_its_place(monkeypatch):
-    """A newly admitted stream fills `max_num_active_reqs`, so the plain request
-    is passed over until the stream ends."""
+# @spec PSTATE-INPUT-015 PSTATE-ADMIT-028
+def test_paused_new_runs_an_idle_stream_input_but_not_a_first_input(monkeypatch):
+    """`a`'s new input makes the idle stream running, so it runs under
+    `PAUSED_NEW`; the first input of the admitted stream `b` waits in the
+    waiting queue until the engine is unpaused."""
+    scheduler = input_driven(monkeypatch)
+    idle_streams(scheduler, "a")
+    assert scheduler.admit_stream(admission_request("b")) is None
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+    send(scheduler, "a", 4)
+    send(scheduler, "b", 4)
+
+    assert schedules(scheduler, 1) == [{"a": 4}]
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    assert schedules(scheduler, 1) == [{"b": 4}]
+
+
+# @spec PSTATE-INPUT-015 PSTATE-INPUT-032
+def test_plain_request_without_a_free_row_waits_in_its_place(monkeypatch):
+    """`a` and the admitted stream `b` hold both active rows, so every step
+    passes over the plain request `x` until `b` ends; `x` then runs in its
+    place, behind `a`'s held input."""
     scheduler = input_driven(monkeypatch, max_num_scheduled_tokens=BUDGET)
     idle_streams(scheduler, "a")
     send(scheduler, "a", BUDGET, 10, 10)
-    scheduler.add_request(stream_input("x", 10, resumable=False))
-    assert schedules(scheduler, 1) == [{"a": BUDGET}]
     assert scheduler.admit_stream(admission_request("b")) is None
+    scheduler.add_request(stream_input("x", 10, resumable=False))
+    assert schedules(scheduler, 2) == [{"a": BUDGET}, {"a": 10}]
 
-    assert schedules(scheduler, 1) == [{"a": 10}]
     scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
 
-    assert schedules(scheduler, 2) == [{"x": 10}, {"a": 10}]
+    assert schedules(scheduler, 2) == [{"a": 10}, {"x": 10}]
 
 
 # @spec PSTATE-INPUT-015
-def test_room_is_counted_where_the_service_reaches_each_plain_request(monkeypatch):
-    """Passes on the base: `x` takes the last unit of room, so the service
-    passes over `y` in the same step; `y` keeps its place and runs once `x`
-    has ended."""
+def test_room_is_counted_where_the_step_reaches_each_plain_request(monkeypatch):
+    """`x` takes the last free row, so the step passes over `y`; `y` keeps its
+    place and runs once `x` has ended."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=2, max_num_scheduled_tokens=BUDGET
     )
@@ -875,62 +1013,69 @@ def test_room_is_counted_where_the_service_reaches_each_plain_request(monkeypatc
     assert schedules(scheduler, 2) == [{"x": 4, "a": 4}, {"y": 4}]
 
 
-# @spec PSTATE-INPUT-015
-def test_waiting_loop_passes_over_a_plain_request_without_room(monkeypatch):
-    """With `a` running and `s` admitted, `max_num_active_reqs` has no room
-    for `p` or `q`, so the waiting loop passes over both and schedules the
-    first input of `s` behind them, which needs no room. Neither joins the
-    deferred queue or counts as skipped: each still waits for capacity, in its
-    place, and once `a` ends `p` runs first."""
+# @spec PSTATE-INPUT-015 PSTATE-INPUT-011
+def test_step_passes_over_a_plain_request_without_a_free_row(monkeypatch):
+    """`a` and the admitted stream `s` hold both active rows. Under the
+    priority policy the plain requests `p` and `q` wait ahead of `s`, whose
+    first input needs no free row: the step passes over `p` and `q` and runs
+    `s`'s input. Neither joins the deferred inputs, which would run ahead of
+    `s`'s next input: once `a` ends, that input runs first, and `p` runs in
+    the step after it."""
     scheduler = input_driven(
-        monkeypatch, max_num_seqs=2, max_num_scheduled_tokens=BUDGET
+        monkeypatch,
+        max_num_seqs=2,
+        max_num_scheduled_tokens=BUDGET,
+        scheduling_policy="priority",
     )
     idle_streams(scheduler, "a")
     send(scheduler, "a", 4)
+    admission, first = admission_request("s"), update("s", 4)
+    admission.priority = first.priority = 1
+    assert scheduler.admit_stream(admission) is None
     for req_id in ("p", "q"):
         scheduler.add_request(stream_input(req_id, 4, resumable=False))
-    assert scheduler.admit_stream(admission_request("s")) is None
-    scheduler.add_request(update("s", 4))
+    scheduler.add_request(first)
+    assert [request.request_id for request in scheduler.waiting] == ["p", "q", "s"]
 
     assert schedules(scheduler, 1) == [{"a": 4, "s": 4}]
-    assert not scheduler.deferred_inputs
-    assert not {r.request_id for r in scheduler.deferred_waiting} & {"p", "q"}
     assert [request.request_id for request in scheduler.waiting] == ["p", "q"]
 
+    send(scheduler, "s", BUDGET)
     scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
-    assert schedules(scheduler, 1) == [{"p": 4}]
+    assert schedules(scheduler, 2) == [{"s": BUDGET}, {"p": 4}]
     assert [request.request_id for request in scheduler.waiting] == ["q"]
 
 
 # @spec PSTATE-INPUT-015 PSTATE-INPUT-011
 @pytest.mark.parametrize(
-    ("max_num_seqs", "deferred"), [(3, ["s"]), (4, ["s", "y"])], ids=["no_room", "room"]
+    ("max_num_seqs", "later"),
+    [(3, [{"s": 10, "a": 6}, {"y": 4}]), (4, [{"s": 10, "y": 4}, {"a": 6}])],
+    ids=["no_room", "room"],
 )
-def test_room_for_a_candidate_the_waiting_loop_stops_before_is_counted_at_the_stop(
-    monkeypatch, max_num_seqs, deferred
+def test_room_for_a_plain_request_the_step_stop_leaves_unreached_is_counted_at_it(
+    monkeypatch, max_num_seqs, later
 ):
-    """`x` takes a unit of room, and the waiting loop stops at the first input
-    of `s`, which does not fit the budget left and joins the deferred queue;
-    `y`, which the stop leaves unreached, joins it only when room is left at
-    the stop."""
+    """`x` takes a free row, and the step stops at the first input of `s`,
+    which does not fit the budget left and is deferred; `y`, which the stop
+    leaves unreached, is deferred only when a row is free at the stop, and
+    only then runs ahead of `a`'s next input."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=max_num_seqs, max_num_scheduled_tokens=BUDGET
     )
     idle_streams(scheduler, "a")
-    send(scheduler, "a", BUDGET - 10)
+    send(scheduler, "a", BUDGET - 10, 6)
     scheduler.add_request(stream_input("x", 4, resumable=False))
     assert scheduler.admit_stream(admission_request("s")) is None
     scheduler.add_request(update("s", 10))
     scheduler.add_request(stream_input("y", 4, resumable=False))
 
-    assert schedules(scheduler, 1) == [{"a": BUDGET - 10, "x": 4}]
-    assert [request.request_id for request in scheduler.deferred_inputs] == deferred
+    assert schedules(scheduler, 3) == [{"a": BUDGET - 10, "x": 4}, *later]
 
 
 # @spec PSTATE-INPUT-015
 def test_first_input_of_an_admitted_stream_needs_no_further_room(monkeypatch):
-    """Passes on the base: the waiting loop exempts a stream in
-    `resumed_streaming_sessions` from its free-slot test."""
+    """The stream's admission took the one active row; its first input runs
+    in that row."""
     scheduler = input_driven(monkeypatch, max_num_seqs=1)
     open_input_driven(scheduler, "s", 4)
 
@@ -939,8 +1084,8 @@ def test_first_input_of_an_admitted_stream_needs_no_further_room(monkeypatch):
 
 # @spec PSTATE-INPUT-016
 def test_fcfs_serves_an_entry_with_k_ahead_within_k_plus_one_steps(monkeypatch):
-    """One input fits each step; `a`'s next input, found short behind `p`,
-    joins the queue behind `q` and `r`."""
+    """One input fits each step; `a`'s next input, left unscheduled behind
+    `p`, joins the deferred inputs behind `q` and `r`."""
     scheduler = input_driven(
         monkeypatch, max_num_seqs=4, max_num_scheduled_tokens=BUDGET
     )
@@ -958,6 +1103,66 @@ def test_fcfs_serves_an_entry_with_k_ahead_within_k_plus_one_steps(monkeypatch):
     ]
 
 
+# @spec PSTATE-INPUT-016 PSTATE-INPUT-011 PSTATE-INPUT-032 PSTATE-ASYNC-007
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_queued_inputs_of_one_stream_delay_no_other_input_past_the_bound(
+    monkeypatch, async_scheduling
+):
+    """`busy` heads `running` with eight inputs queued, four other streams
+    each receive one input every three steps, and one input fits a step. The
+    test derives deferral from the schedules: an input held at a step's start
+    that the step leaves unscheduled is deferred behind the inputs already
+    deferred and those ahead of it in `running`. An input deferred with k
+    inputs ahead of it runs within the next k + 1 steps, and each row applies
+    one whole input."""
+    streams = ["busy", "o1", "o2", "o3", "o4"]
+    length = 6
+    scheduler = input_driven(
+        monkeypatch,
+        max_num_seqs=len(streams),
+        max_num_scheduled_tokens=length,
+        async_scheduling=async_scheduling,
+        facts={"persistent_state_reads_positions": False},
+    )
+    idle_streams(scheduler, *streams)
+    sent = dict.fromkeys(streams, 0)
+    ran = dict.fromkeys(streams, 0)
+    send(scheduler, "busy", *[length] * 8)
+    sent["busy"] = 8
+    depth = scheduler.vllm_config.max_concurrent_batches
+    in_flight: deque = deque()
+    deferred: dict[str, tuple[int, int]] = {}
+    waits: list[tuple[int, int]] = []
+    for step in range(60):
+        for i, req_id in enumerate(streams[1:]):
+            if step < 18 and step % 3 == i % 3:
+                send(scheduler, req_id, length)
+                sent[req_id] += 1
+        held = [r.request_id for r in scheduler.running]
+        held = [req_id for req_id in held if sent[req_id] > ran[req_id]]
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        assert set(scheduled.values()) <= {length}
+        for req_id in scheduled:
+            ran[req_id] += 1
+            if req_id in deferred:
+                deferred_at, k = deferred.pop(req_id)
+                waits.append((step - deferred_at, k))
+        for req_id in held:
+            if req_id not in scheduled and req_id not in deferred:
+                deferred[req_id] = (step, len(deferred))
+        in_flight.append(output)
+        if len(in_flight) == depth:
+            done = in_flight.popleft()
+            scheduler.update_from_output(done, rows_runner_output(done, {}))
+
+    assert ran == sent
+    assert not deferred
+    assert max((k for _, k in waits), default=0) > 0
+    for wait, k in waits:
+        assert wait <= k + 1
+
+
 def open_with_priority(scheduler, req_id: str, num_tokens: int, priority: int):
     """Open the stream `req_id` with `priority` and its first input."""
     admission, first = admission_request(req_id), update(req_id, num_tokens)
@@ -966,7 +1171,7 @@ def open_with_priority(scheduler, req_id: str, num_tokens: int, priority: int):
     scheduler.add_request(first)
 
 
-# @spec PSTATE-INPUT-017
+# @spec PSTATE-INPUT-016
 def test_priority_orders_the_deferred_queue_before_first_deferral(monkeypatch):
     """`h` outranks `p` and `q` and is deferred a step after them: it overtakes
     `q`, while `q` never overtakes `p`."""
@@ -984,6 +1189,86 @@ def test_priority_orders_the_deferred_queue_before_first_deferral(monkeypatch):
     open_with_priority(scheduler, "h", 10, priority=0)
 
     assert schedules(scheduler, 3) == [{"p": 10}, {"h": 10}, {"q": 10}]
+
+
+# @spec PSTATE-INPUT-016 PSTATE-INPUT-011
+def test_deferred_input_runs_before_a_held_input_of_higher_priority(monkeypatch):
+    """Under the priority policy `a` outranks `p`, but `p`'s first input is
+    deferred and `a`'s next input is not, so `p`'s runs first."""
+    scheduler = input_driven(
+        monkeypatch,
+        max_num_seqs=3,
+        max_num_scheduled_tokens=BUDGET,
+        scheduling_policy="priority",
+    )
+    idle_streams(scheduler, "a")
+    send(scheduler, "a", BUDGET, 10)
+    open_with_priority(scheduler, "p", 10, priority=1)
+
+    assert schedules(scheduler, 3) == [{"a": BUDGET}, {"p": 10}, {"a": 10}]
+
+
+# @spec PSTATE-INPUT-004 PSTATE-INPUT-016
+def test_stream_keeps_its_admission_priority_whatever_its_inputs_carry(
+    monkeypatch,
+):
+    scheduler = input_driven(monkeypatch, scheduling_policy="priority")
+    admission = admission_request("s")
+    admission.priority = 1
+    assert scheduler.admit_stream(admission) is None
+    for num_tokens in (3, 2):
+        data = update("s", num_tokens)
+        data.priority = 0
+        scheduler.add_request(data)
+    assert admission.priority == 1
+
+    assert schedules(scheduler, 2) == [{"s": 3}, {"s": 2}]
+    assert admission.priority == 1
+
+
+# Declaration
+
+
+# @spec PSTATE-DECL-037
+@pytest.mark.parametrize("mode", ["input_driven", "turn"])
+def test_nonzero_watermark_is_refused_only_for_an_input_driven_model(monkeypatch, mode):
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    if mode == "turn":
+        scheduler = make_scheduler(monkeypatch, facts=facts, watermark=0.01)
+        assert scheduler.scheduler_config.watermark == 0.01
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"--watermark \(SchedulerConfig\.watermark\) "
+            "is not supported for this model",
+        ):
+            make_scheduler(monkeypatch, facts=facts, watermark=0.01)
+
+
+# @spec PSTATE-DECL-038 PSTATE-INPUT-011
+def test_prefill_schedule_interval_warns_once_and_holds_back_no_input(
+    monkeypatch, caplog_vllm
+):
+    """A step that the option would leave to decode rows, which
+    `throttle_prefills` marks, schedules `a`'s held input and `p`'s first
+    input. The cache of `warning_once` is cleared so that a configuration an
+    earlier test built does not hide the warning."""
+    _print_warning_once.cache_clear()
+    scheduler = input_driven(monkeypatch, prefill_schedule_interval=2)
+    warnings = [
+        r
+        for r in caplog_vllm.records
+        if r.levelno == logging.WARNING
+        and "prefill_schedule_interval" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    idle_streams(scheduler, "a")
+    send(scheduler, "a", 4)
+    open_input_driven(scheduler, "p", 10)
+
+    output = scheduler.schedule(throttle_prefills=True)
+
+    assert output.num_scheduled_tokens == {"a": 4, "p": 10}
 
 
 # Plain requests

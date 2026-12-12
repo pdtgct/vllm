@@ -18,8 +18,9 @@ import math
 import pytest
 import torch
 
-from vllm.config import ModelConfig
+from vllm.config import LoRAConfig, ModelConfig
 from vllm.exceptions import GenerationError
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import RequestError
 from vllm.sampling_params import (
@@ -352,6 +353,26 @@ def terminal_output(outputs, req_id: str) -> EngineCoreOutput:
     return output
 
 
+def fail_allocation(monkeypatch: pytest.MonkeyPatch, scheduler, *req_ids: str):
+    """Make the KV cache manager refuse every slot allocation for `req_ids`, a
+    failure that PF-7 rules out and only a broken invariant causes.
+
+    Returns:
+        The ids whose allocations fail; clear it to let them allocate again.
+
+    """
+    failing = set(req_ids)
+    allocate = scheduler.kv_cache_manager.allocate_slots
+
+    def allocate_slots(request, *args, **kwargs):
+        if request.request_id in failing:
+            return None
+        return allocate(request, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", allocate_slots)
+    return failing
+
+
 WHISPER = "openai/whisper-large-v3-turbo"
 """An encoder-decoder model: its prompt does not count its encoder tokens."""
 ENCODER_BUDGET = 2048
@@ -386,6 +407,21 @@ def over_the_encoder_compute_budget(scheduler, req_id: str, **kwargs) -> Request
         4,
         mm_hashes_list=[[f"{req_id}-first", f"{req_id}-second"]],
         mm_positions=[[PlaceholderRange(offset=0, length=length)] * 2],
+        **kwargs,
+    )
+    for feature in request.mm_features:
+        feature.modality = "audio"
+    return request
+
+
+def with_audio(req_id: str, identifier: str, num_embeds: int, **kwargs) -> Request:
+    """`stream_input` of four tokens for an encoder-decoder model whose one audio
+    item, at position 0, takes `num_embeds` encoder-cache slots."""
+    request = stream_input(
+        req_id,
+        4,
+        mm_hashes_list=[[identifier]],
+        mm_positions=[[PlaceholderRange(offset=0, length=num_embeds)]],
         **kwargs,
     )
     for feature in request.mm_features:
@@ -1491,11 +1527,15 @@ def test_first_input_becomes_prompt_and_moves_reservation_without_a_gap(
 
 
 def _hold_row(scheduler, kind: str, req_id: str) -> None:
+    """Make `req_id` a row holder of `kind`, or, for `"single"`, a single
+    request that waits for an active row."""
     if kind == "admitted":
         scheduler.admit_stream(admission_request(req_id))
     elif kind == "resumed":
         scheduler.admit_stream(admission_request(req_id))
         scheduler.add_request(update(req_id, 4))
+    elif kind == "single":
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
     else:
         open_stream(scheduler, req_id, 4, [EOS if kind == "parked" else TOKEN])
 
@@ -1509,9 +1549,15 @@ def _hold_row(scheduler, kind: str, req_id: str) -> None:
         ("parked", "admitted"),
         ("parked", "resumed"),
         ("admitted", "resumed"),
+        ("running", "single"),
+        ("single", "admitted"),
     ],
 )
-def test_admission_counts_running_parked_and_resumed_rows(monkeypatch, first, second):
+def test_admission_counts_row_holders_and_waiting_single_requests(
+    monkeypatch, first, second
+):
+    """A single request that waits for an active row counts as a row
+    holder does."""
     scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
     _hold_row(scheduler, first, "a")
     _hold_row(scheduler, second, "b")
@@ -1522,6 +1568,157 @@ def test_admission_counts_running_parked_and_resumed_rows(monkeypatch, first, se
     scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
 
     assert scheduler.admit_stream(admission_request("c")) is None
+
+
+def _open(scheduler, opener: str, req_id: str) -> str | None:
+    """Ask core to admit the stream `req_id` through `admit_stream` or an ADD
+    that opens it with a 4-token input."""
+    if opener == "admit_stream":
+        return scheduler.admit_stream(admission_request(req_id))
+    return scheduler.open_stream(stream_input(req_id, 4))
+
+
+# @spec PSTATE-ADMIT-004 PSTATE-ADMIT-018 PSTATE-INPUT-015
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_stream_is_refused_the_row_a_waiting_single_request_takes_next(
+    monkeypatch, mode, opener, policy
+):
+    """`a` and `b` hold both active rows, so the single request `x` waits.
+    The row that `b` frees is `x`'s: `c` is refused while `x` waits for it and
+    admitted once `x` has run and finished. Under the priority policy `c`
+    outranks `x` and is refused all the same."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy=policy
+    )
+    for req_id in ("a", "b"):
+        assert scheduler.admit_stream(admission_request(req_id)) is None
+    single = stream_input("x", 4, resumable=False, max_tokens=1)
+    single.priority = 1
+    scheduler.add_request(single)
+    output, _ = step(scheduler)
+    assert "x" not in output.num_scheduled_tokens
+
+    scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
+    assert _open(scheduler, opener, "c") == "active_limit"
+    assert "c" not in scheduler.requests
+
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"x": 4}
+    assert single.is_finished()
+    assert _open(scheduler, opener, "c") is None
+
+
+# @spec PSTATE-ADMIT-033 PSTATE-ADMIT-004
+def test_turn_single_request_passes_one_whose_grammar_is_not_ready(monkeypatch):
+    """`a` holds one of two active rows. `x`, whose grammar has not compiled,
+    waits for the other and so counts against a stream's admission; the free
+    row goes to `y`, the first single request behind `x` that a step can run,
+    and `z` waits."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+    assert scheduler.admit_stream(admission_request("a")) is None
+    params = SamplingParams(
+        max_tokens=100,
+        output_kind=RequestOutputKind.DELTA,
+        structured_outputs=StructuredOutputsParams(regex="a+"),
+    )
+    (pending,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=["x"], sampling_params=params
+    )
+    scheduler.add_request(pending)
+    assert pending.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert scheduler.admit_stream(admission_request("c")) == "active_limit"
+    for req_id in ("y", "z"):
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 4}
+
+
+# @spec PSTATE-ADMIT-033
+def test_turn_free_row_goes_to_waiting_single_requests_in_priority_order(
+    monkeypatch,
+):
+    """`a` holds one of two active rows. Under the priority policy `y`, which
+    arrived after `x` and outranks it, takes the free row."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    assert scheduler.admit_stream(admission_request("a")) is None
+    for req_id, priority in (("x", 1), ("y", 0)):
+        single = stream_input(req_id, 4, resumable=False)
+        single.priority = priority
+        scheduler.add_request(single)
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 4}
+
+
+# @spec PSTATE-ADMIT-033
+@pytest.mark.parametrize("cause", ["max_loras", "encoder_compute", "encoder_cache"])
+def test_turn_single_request_passes_one_the_step_holds_back(monkeypatch, cause):
+    """`a` holds an active row. The step holds `x` back, because the adapter
+    limit holds it back or because its multimodal features, which fit an empty
+    step, do not fit what `w`'s leave of the encoder compute budget or the
+    encoder cache, and the last free row goes to `y`, behind `x`."""
+    if cause == "max_loras":
+        scheduler = make_scheduler(
+            monkeypatch, max_num_seqs=2, lora_config=LoRAConfig(max_loras=1)
+        )
+        running = stream_input("a", 4, resumable=False)
+        running.lora_request = LoRARequest("a-adapter", 1, "/path/a")
+        scheduler.add_request(running)
+        step(scheduler)
+        held_back = stream_input("x", 4, resumable=False)
+        held_back.lora_request = LoRARequest("x-adapter", 2, "/path/x")
+        expected = {"a": 1, "y": 4}
+    else:
+        if cause == "encoder_compute":
+            scheduler = make_scheduler(
+                monkeypatch,
+                max_num_seqs=3,
+                model=WHISPER,
+                max_num_batched_tokens=ENCODER_BUDGET,
+                encoder_cache_size=4 * ENCODER_BUDGET,
+            )
+            # Each item fits the encoder compute budget alone, not both.
+            num_embeds = ENCODER_BUDGET // 2 + 1
+            ahead = with_audio("w", "w-audio", num_embeds, resumable=False)
+            held_back = with_audio("x", "x-audio", num_embeds, resumable=False)
+        else:
+            scheduler = make_scheduler(
+                monkeypatch,
+                max_num_seqs=3,
+                model="llava-hf/llava-1.5-7b-hf",
+                max_model_len=1024,
+                max_num_batched_tokens=2048,
+                encoder_cache_size=600,
+            )
+            # Each image fits the encoder cache alone, not both.
+            ahead, held_back = (
+                stream_input(
+                    req_id,
+                    num_embeds + 10,
+                    resumable=False,
+                    mm_hashes_list=[[f"{req_id}-image"]],
+                    mm_positions=[[PlaceholderRange(offset=5, length=num_embeds)]],
+                )
+                for req_id, num_embeds in (("w", 350), ("x", 300))
+            )
+        assert scheduler.admit_stream(admission_request("a")) is None
+        scheduler.add_request(ahead)
+        expected = {"w": ahead.num_tokens, "y": 4}
+    scheduler.add_request(held_back)
+    scheduler.add_request(stream_input("y", 4, resumable=False))
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == expected
+    assert held_back.status == RequestStatus.WAITING
 
 
 # @spec PSTATE-ADMIT-024

@@ -3323,6 +3323,7 @@ class VllmConfig:
             self.ec_transfer_config,
         )
         no_warmup = not model_config.persistent_state_accepts_synthetic_warmup
+        input_driven = model_config.persistent_state_stream_mode == "input_driven"
         unsupported = (
             ("enable_prefix_caching", self.cache_config.enable_prefix_caching),
             (
@@ -3345,10 +3346,23 @@ class VllmConfig:
             ),
             ("enable_fault_tolerance", no_warmup and parallel.enable_fault_tolerance),
             ("enable_elastic_ep", no_warmup and parallel.enable_elastic_ep),
+            # @spec PSTATE-DECL-037: the watermark can refuse a guaranteed
+            # allocation.
+            (
+                "--watermark (SchedulerConfig.watermark)",
+                input_driven and self.scheduler_config.watermark > 0,
+            ),
         )
         for option, requested in unsupported:
             if requested:
                 raise ValueError(f"{option} is not supported for this model")
+        if input_driven and self.scheduler_config.prefill_schedule_interval > 1:
+            # @spec PSTATE-DECL-038
+            logger.warning_once(
+                "prefill_schedule_interval=%d has no effect for this model: "
+                "every step schedules the inputs that fit.",
+                self.scheduler_config.prefill_schedule_interval,
+            )
 
     def _limit_max_model_len_to_draft(self) -> None:
         """Lower max_model_len to the draft model's when the model runner

@@ -100,6 +100,8 @@ def create_scheduler(
     lora_config: LoRAConfig | None = None,
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
+    watermark: float = 0.0,
+    prefill_schedule_interval: int = 1,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -152,7 +154,8 @@ def create_scheduler(
         cache_aware_admission_window=cache_aware_admission_window,
         cache_aware_admission_threshold=cache_aware_admission_threshold,
         # Ensure admission/preemption mechanics are deterministic
-        watermark=0.0,
+        watermark=watermark,
+        prefill_schedule_interval=prefill_schedule_interval,
         policy=scheduling_policy,
     )
     # Cache config, optionally force APC

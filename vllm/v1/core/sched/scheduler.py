@@ -331,9 +331,12 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         # Plain requests of an input-driven model that add_request refused,
         # never held, each with the error of its one output.
         self.refused_requests: list[tuple[Request, RequestError]] = []
-        # Requests whose input a step left unscheduled for a budget, each with
-        # its service-order key.
-        self.deferred_inputs: dict[Request, tuple[int, int, float]] = {}
+        # Requests whose input a step left unscheduled while it was eligible,
+        # in precedence order.
+        self.deferred_inputs: dict[Request, None] = {}
+        # Requests whose KV allocation failed, to finish as per-request errors
+        # in update_from_output.
+        self.kv_allocation_error_reqs: dict[str, RequestError] = {}
         # The step state of an input-driven model's scheduling.
         self._input_step = InputStep() if self.input_driven else None
 
@@ -848,7 +851,8 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         req_index = 0
         inputs = self._input_step
         if inputs is not None:
-            # An input-driven model schedules each held input whole.
+            # An input-driven model's walk replaces the running and waiting
+            # loops.
             inputs.begin(
                 token_budget=token_budget,
                 input_budget=input_budget,
@@ -861,12 +865,13 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 num_scheduled_tokens=num_scheduled_tokens,
                 scheduled_encoder_inputs=scheduled_encoder_inputs,
             )
-            self._schedule_held_inputs(inputs)
+            self._schedule_inputs(inputs)
             token_budget = inputs.token_budget
             input_budget = inputs.input_budget
             encoder_compute_budget = inputs.encoder_compute_budget
             if iteration_details is not None:
                 num_scheduled_encoder_inputs += inputs.num_encoder_inputs
+            inputs.end()
         while inputs is None and req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
             if input_budget <= draft_slots:
@@ -1145,11 +1150,12 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
-        # Whether the waiting loop stopped on an exhausted budget or at a head
-        # that does not fit, before the inputs behind it.
-        waiting_stopped_on_budget = False
         # Next, schedule the WAITING requests.
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        if (
+            inputs is None
+            and not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
@@ -1200,23 +1206,14 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     # only, which take neither until their KV has arrived.
                     request_queue = self.async_kv_waiting
                 else:
-                    waiting_stopped_on_budget = token_budget <= 0
                     break
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
-                    waiting_stopped_on_budget = not loads_only and (
-                        input_budget <= draft_slots
-                    )
                     break
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
-
-                if self.deferred_inputs and request in self.deferred_inputs:
-                    # @spec PSTATE-INPUT-014
-                    skip_request(request_queue)
-                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1444,13 +1441,6 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     # Resumed sessions behind it need no free slot.
                     skip_request(request_queue)
                     continue
-                if waits_for_slot and self.input_driven:
-                    # @spec PSTATE-INPUT-015: an input-driven model's plain
-                    # request without room is passed over, so that a first
-                    # input behind it, which needs no room, still runs; it
-                    # keeps its place and counts as waiting, not skipped.
-                    step_skipped_waiting.appendleft(request_queue.pop_request())
-                    continue
                 if (
                     (
                         load_kv_async
@@ -1464,6 +1454,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 ):
                     # Past an async KV load limit, or needs a running slot while none
                     # is free. It waits at the head of its queue; others may admit.
+                    # @spec PSTATE-ADMIT-033
                     if request_queue is not self.async_kv_waiting:
                         break
                     take_async_kv = False
@@ -1530,7 +1521,6 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
-                        waiting_stopped_on_budget = True
                         break
 
                     num_new_tokens = min(num_new_tokens, request_token_budget)
@@ -1596,9 +1586,6 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
-                        if inputs is not None:
-                            # Its encoder budget or cache is short.
-                            inputs.found_short.append(request)
                         skip_request(request_queue)
                         continue
 
@@ -1820,9 +1807,6 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
-
-        if inputs is not None:
-            self._defer_step_inputs(inputs, waiting_stopped_on_budget)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -2663,6 +2647,17 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 row_bound_exceeded_req_ids = (
                     row_bound_exceeded_req_ids - freed_row_req_ids
                 )
+        # @spec PSTATE-FAIL-016 PSTATE-ADMIT-014: a recorded KV-allocation
+        # error ends its request before any row of this output acts on it.
+        kv_allocation_error_reqs = self.kv_allocation_error_reqs
+        if kv_allocation_error_reqs:
+            self.kv_allocation_error_reqs = {}
+            if failed_req_ids:
+                failed_req_ids = failed_req_ids - kv_allocation_error_reqs.keys()
+            if row_bound_exceeded_req_ids:
+                row_bound_exceeded_req_ids = (
+                    row_bound_exceeded_req_ids - kv_allocation_error_reqs.keys()
+                )
 
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
@@ -2712,6 +2707,9 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
+                continue
+            if kv_allocation_error_reqs and req_id in kv_allocation_error_reqs:
+                # Finished below with its KV-allocation error.
                 continue
             if failed_req_ids and req_id in failed_req_ids:
                 # The model could not advance this row's state: finished as an
@@ -3014,6 +3012,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        request_errors.update(kv_allocation_error_reqs)
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3585,15 +3584,11 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
 
     def stream_admission_refusal(self) -> str | None:
         """Why a new state stream cannot be admitted now, or None."""
-        # @spec PSTATE-ADMIT-004
+        # @spec PSTATE-ADMIT-004: the row holders and the single requests that
+        # wait for a row, each in `running` or in one waiting queue.
         if self._pause_state != PauseState.UNPAUSED:
             return "engine_paused"
-        num_active = (
-            len(self.running)
-            + self.num_waiting_for_streaming_input
-            + len(self.resumed_streaming_sessions)
-        )
-        if num_active >= self.max_num_active_reqs:
+        if sum(self.get_request_counts()) >= self.max_num_active_reqs:
             return "active_limit"
         return None
 
@@ -3734,6 +3729,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self.deferred_inputs.pop(request, None)
         request_id = request.request_id
+        self.kv_allocation_error_reqs.pop(request_id, None)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)
