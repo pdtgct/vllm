@@ -1444,6 +1444,13 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     # Resumed sessions behind it need no free slot.
                     skip_request(request_queue)
                     continue
+                if waits_for_slot and self.input_driven:
+                    # @spec PSTATE-INPUT-015: an input-driven model's plain
+                    # request without room is passed over, so that a first
+                    # input behind it, which needs no room, still runs; it
+                    # keeps its place and counts as waiting, not skipped.
+                    step_skipped_waiting.appendleft(request_queue.pop_request())
+                    continue
                 if (
                     (
                         load_kv_async

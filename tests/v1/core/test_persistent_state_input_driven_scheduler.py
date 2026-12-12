@@ -859,6 +859,75 @@ def test_deferred_plain_request_waits_for_room_and_keeps_its_place(monkeypatch):
 
 
 # @spec PSTATE-INPUT-015
+def test_room_is_counted_where_the_service_reaches_each_plain_request(monkeypatch):
+    """Passes on the base: `x` takes the last unit of room, so the service
+    passes over `y` in the same step; `y` keeps its place and runs once `x`
+    has ended."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=2, max_num_scheduled_tokens=BUDGET
+    )
+    idle_streams(scheduler, "a")
+    send(scheduler, "a", BUDGET, 4)
+    for req_id in ("x", "y"):
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
+    assert schedules(scheduler, 1) == [{"a": BUDGET}]
+
+    assert schedules(scheduler, 2) == [{"x": 4, "a": 4}, {"y": 4}]
+
+
+# @spec PSTATE-INPUT-015
+def test_waiting_loop_passes_over_a_plain_request_without_room(monkeypatch):
+    """With `a` running and `s` admitted, `max_num_active_reqs` has no room
+    for `p` or `q`, so the waiting loop passes over both and schedules the
+    first input of `s` behind them, which needs no room. Neither joins the
+    deferred queue or counts as skipped: each still waits for capacity, in its
+    place, and once `a` ends `p` runs first."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=2, max_num_scheduled_tokens=BUDGET
+    )
+    idle_streams(scheduler, "a")
+    send(scheduler, "a", 4)
+    for req_id in ("p", "q"):
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
+    assert scheduler.admit_stream(admission_request("s")) is None
+    scheduler.add_request(update("s", 4))
+
+    assert schedules(scheduler, 1) == [{"a": 4, "s": 4}]
+    assert not scheduler.deferred_inputs
+    assert not {r.request_id for r in scheduler.deferred_waiting} & {"p", "q"}
+    assert [request.request_id for request in scheduler.waiting] == ["p", "q"]
+
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    assert schedules(scheduler, 1) == [{"p": 4}]
+    assert [request.request_id for request in scheduler.waiting] == ["q"]
+
+
+# @spec PSTATE-INPUT-015 PSTATE-INPUT-011
+@pytest.mark.parametrize(
+    ("max_num_seqs", "deferred"), [(3, ["s"]), (4, ["s", "y"])], ids=["no_room", "room"]
+)
+def test_room_for_a_candidate_the_waiting_loop_stops_before_is_counted_at_the_stop(
+    monkeypatch, max_num_seqs, deferred
+):
+    """`x` takes a unit of room, and the waiting loop stops at the first input
+    of `s`, which does not fit the budget left and joins the deferred queue;
+    `y`, which the stop leaves unreached, joins it only when room is left at
+    the stop."""
+    scheduler = input_driven(
+        monkeypatch, max_num_seqs=max_num_seqs, max_num_scheduled_tokens=BUDGET
+    )
+    idle_streams(scheduler, "a")
+    send(scheduler, "a", BUDGET - 10)
+    scheduler.add_request(stream_input("x", 4, resumable=False))
+    assert scheduler.admit_stream(admission_request("s")) is None
+    scheduler.add_request(update("s", 10))
+    scheduler.add_request(stream_input("y", 4, resumable=False))
+
+    assert schedules(scheduler, 1) == [{"a": BUDGET - 10, "x": 4}]
+    assert [request.request_id for request in scheduler.deferred_inputs] == deferred
+
+
+# @spec PSTATE-INPUT-015
 def test_first_input_of_an_admitted_stream_needs_no_further_room(monkeypatch):
     """Passes on the base: the waiting loop exempts a stream in
     `resumed_streaming_sessions` from its free-slot test."""

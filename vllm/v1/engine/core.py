@@ -2351,7 +2351,9 @@ class EngineCoreProc(EngineCore):
             stream.client_index,
             finish_reason,
             error,
-            terminal=True,
+            # @spec PSTATE-REPORT-012: every output of a plain request of an
+            # input-driven model carries `terminal` false.
+            terminal=stream.resumable or not self._input_driven,
             mm_cache_miss_hashes=mm_cache_miss_hashes,
         )
 

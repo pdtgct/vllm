@@ -727,6 +727,120 @@ def test_recovery_leaves_no_dropped_row_for_a_request_reusing_the_id(monkeypatch
     assert output.new_token_ids == [TOKEN]
 
 
+PLAIN_END_CAUSES = {
+    cause: END_CAUSES[cause][0]
+    for cause in (
+        "abort_from_input_queue",
+        "abort_from_eager_queue",
+        "abort_mode_pause",
+        "shutdown",
+        "fail_policy_recovery",
+    )
+}
+"""The ends of PSTATE-END-010 that can reach a plain request, other than those
+of PSTATE-ADMIT-021 (`HELD_ID_ENDS`): all but an input in shutdown, which
+needs a stream."""
+CORE_STARTED_ENDS = {"abort_mode_pause", "shutdown", "fail_policy_recovery"}
+"""The ends that core starts, and for which core publishes the abort output."""
+
+
+# @spec PSTATE-END-010 PSTATE-PAGE-008 PSTATE-REPORT-012
+@pytest.mark.parametrize("cause", PLAIN_END_CAUSES)
+def test_end_with_its_row_in_flight_frees_a_plain_request_at_once(monkeypatch, cause):
+    """Passes on the base. The end frees the request and its page before the
+    row's output arrives, and that output is dropped. An end that core starts
+    publishes, after the free, the one output of any aborted request: no
+    tokens, `ABORT` and `terminal` false. For an explicit abort the frontend's
+    `OutputProcessor.abort_requests` publishes that output before core
+    receives the abort, so core publishes none; that frontend path is
+    upstream's, and the stream tests of PSTATE-PAGE-008 check that a freed
+    page is reinitialized only for a new owner in a later step."""
+    core, free_pages = _core(monkeypatch, async_scheduling=True)
+    _add(core, _input(continuation=False, resumable=False))
+    in_flight = core.scheduler.schedule()
+    assert in_flight.num_scheduled_tokens == {"s": 2}
+
+    PLAIN_END_CAUSES[cause](core)
+
+    assert not core.scheduler.has_request("s")
+    assert _free_pages(core.scheduler) == free_pages
+    if cause in CORE_STARTED_ENDS:
+        _, output, held, free_at_publish = _only_output(core)
+        assert (output.finish_reason, output.terminal, output.new_token_ids) == (
+            FinishReason.ABORT,
+            False,
+            [],
+        )
+        assert not held
+        assert free_at_publish == free_pages
+    published = list(core.output_queue.published)
+    assert len(published) == (1 if cause in CORE_STARTED_ENDS else 0)
+
+    collected = core.scheduler.update_from_output(
+        in_flight, rows_runner_output(in_flight, {"s": [TOKEN]})
+    )
+    assert _finishes(collected) == []
+    assert core.output_queue.published == published
+
+
+HELD_ID_ENDS = {
+    "opener": lambda core: _add(core, _input(continuation=False)),
+    "plain_request": lambda core: _add(
+        core, _input(continuation=False, resumable=False)
+    ),
+    "admit_stream": lambda core: core.admit_stream(_admission()),
+}
+"""The ends of PSTATE-ADMIT-021 for a held id: an opener, a second ADD without
+the continuation flag, and an `admit_stream` call."""
+
+
+# @spec PSTATE-END-010 PSTATE-ADMIT-021 PSTATE-ADMIT-022 PSTATE-REPORT-012
+@pytest.mark.parametrize(
+    "shutting_down", [False, True], ids=["running", "shutting_down"]
+)
+@pytest.mark.parametrize("end", HELD_ID_ENDS)
+def test_held_id_ends_a_plain_request_with_terminal_false(
+    monkeypatch, end, shutting_down
+):
+    """An end of PSTATE-ADMIT-021 ends a held plain request at once, with its
+    row in flight, and core publishes after the free the request's one
+    output: no tokens and `terminal` false, as every output of a plain
+    request; `ABORT` for an ADD while core shuts down (PSTATE-ADMIT-022) and
+    `ERROR` otherwise, `admit_stream` refusing `duplicate_request_id`."""
+    core, free_pages = _core(monkeypatch, async_scheduling=True)
+    _add(core, _input(continuation=False, resumable=False))
+    in_flight = core.scheduler.schedule()
+    assert in_flight.num_scheduled_tokens == {"s": 2}
+    if shutting_down:
+        core.shutdown_state = EngineShutdownState.REQUESTED
+    finish_reason = (
+        FinishReason.ABORT
+        if shutting_down and end != "admit_stream"
+        else FinishReason.ERROR
+    )
+
+    result = HELD_ID_ENDS[end](core)
+
+    if end == "admit_stream":
+        assert result == "duplicate_request_id"
+
+    assert not core.scheduler.has_request("s")
+    assert _free_pages(core.scheduler) == free_pages
+    _, output, held, free_at_publish = _only_output(core)
+    assert (output.finish_reason, output.terminal, output.new_token_ids) == (
+        finish_reason,
+        False,
+        [],
+    )
+    assert not held
+    assert free_at_publish == free_pages
+    collected = core.scheduler.update_from_output(
+        in_flight, rows_runner_output(in_flight, {"s": [TOKEN]})
+    )
+    assert _finishes(collected) == []
+    assert len(core.output_queue.published) == 1
+
+
 # Plain requests
 
 PLAIN_REFUSALS = [
