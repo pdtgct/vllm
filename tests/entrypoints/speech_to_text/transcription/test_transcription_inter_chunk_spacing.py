@@ -440,12 +440,11 @@ _SERVING_CLASSES = pytest.mark.parametrize(
 
 
 class _StubInputDrivenModel(_StubTranscriptionModel):
-    """`_StubTranscriptionModel` with every response format and language
-    detection; `post_process_output` brackets the text it receives."""
+    """`_StubTranscriptionModel` with every response format;
+    `post_process_output` brackets the text it receives."""
 
     supports_segment_timestamp = True
     supports_diarized_transcription = True
-    supports_explicit_language_detection = True
 
     @classmethod
     def post_process_output(cls, text: str, model_config) -> str:
@@ -468,18 +467,6 @@ class _StubInputDrivenModel(_StubTranscriptionModel):
     @classmethod
     def validate_language(cls, language: str | None) -> str | None:
         return language
-
-    @classmethod
-    def get_language_detection_prompt(cls, audio, stt_config) -> dict:
-        return {"prompt": "detect"}
-
-    @classmethod
-    def get_language_token_ids(cls, tokenizer) -> list[int]:
-        return [1]
-
-    @classmethod
-    def parse_language_detection_output(cls, token_ids, tokenizer) -> str:
-        return "en"
 
     @classmethod
     def get_generation_prompt(cls, stt_params) -> dict:
@@ -869,11 +856,12 @@ async def test_input_driven_diarized_stream_parses_the_raw_text_once(monkeypatch
 # @spec PSTATE-INPUT-029
 @_SERVING_CLASSES
 @pytest.mark.asyncio
-async def test_input_driven_language_detection_stays_a_plain_request(
+async def test_input_driven_file_without_a_language_sends_no_detection_request(
     serving_cls, monkeypatch
 ):
-    """A request that names no language detects it with a plain request, then
-    sends the file as one stream."""
+    """Guard: passes on the base. A request that names no language makes one
+    `generate` call, for the file's stream, and renders each chunk prompt with
+    the language that `validate_language` returns for none, `auto`."""
     engine = _InputDrivenEngine(["hello", " world"])
     serving = _input_driven_serving(serving_cls, engine)
     audio = np.zeros(16000, dtype=np.float32)
@@ -887,16 +875,24 @@ async def test_input_driven_language_detection_stays_a_plain_request(
         "render_cmpl_async",
         AsyncMock(return_value=[tokens_input([11]), tokens_input([12])]),
     )
+    languages = []
+
+    def validate_language(cls, language: str | None) -> str:
+        return language or "auto"
+
+    def get_generation_prompt(cls, stt_params) -> dict:
+        languages.append(stt_params.language)
+        return {"prompt": "chunk"}
+
+    for method in (validate_language, get_generation_prompt):
+        monkeypatch.setattr(_StubInputDrivenModel, method.__name__, classmethod(method))
 
     await _create(serving, language=None, stream=False, response_format="json")
 
     assert [isinstance(prompt, AsyncGenerator) for prompt, _, _ in engine.calls] == [
-        False,
-        True,
+        True
     ]
-    detect_prompt, _, detect_request_id = engine.calls[0]
-    assert detect_prompt == {"prompt": "detect"}
-    assert detect_request_id.endswith("-lang_detect")
+    assert languages == ["auto", "auto"]
 
 
 # @spec PSTATE-INPUT-029

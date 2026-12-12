@@ -392,7 +392,7 @@ class LLMEngine:
                 if outputs.outputs:
                     self.do_log_stats_with_interval()
 
-        # 5) Raise core's refusal of a plain request at its ADD.
+        # 5) Raise core's refusal of a plain request at its ADD or in a step.
         if refusal is not None:
             raise refusal.to_exception()
 
@@ -401,9 +401,10 @@ class LLMEngine:
     def _held_request_refusal(
         self, outputs: list[EngineCoreOutput]
     ) -> RequestError | None:
-        """Core's refusal, at its ADD, of a plain request of an input-driven
-        model that the output processor holds, or None. A refusal of a request
-        that an earlier call dropped is not this call's and is ignored."""
+        """Core's refusal, at its ADD or in a step, of a plain request of an
+        input-driven model that the output processor holds, or None. A refusal
+        of a request that an earlier call dropped is not this call's and is
+        ignored."""
         if self.persistent_state_stream_mode != "input_driven":
             return None
         # @spec PSTATE-ADMIT-032

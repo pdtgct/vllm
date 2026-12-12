@@ -138,6 +138,7 @@ class InputDrivenSchedulerMixin:
     refused_requests: list[tuple[Request, RequestError]]
     deferred_inputs: dict[Request, None]
     kv_allocation_error_reqs: dict[str, RequestError]
+    rejected_input_reqs: dict[str, RequestError]
     _try_schedule_encoder_inputs: Callable[
         [Request, int, int, int], tuple[list[int], int, int, list[int], list[int]]
     ]
@@ -308,9 +309,23 @@ class InputDrivenSchedulerMixin:
         return self._input_fit_error(request)
 
     def _input_fit_error(self, request: Request) -> RequestError | None:
-        """The error for an input of an input-driven model that cannot fit an
-        otherwise empty step, or None."""
+        """The error for an input of an input-driven model that repeats an
+        identifier with different embedding counts or cannot fit an otherwise
+        empty step, or None."""
         # @spec PSTATE-END-001 PSTATE-INPUT-028
+        if not self.is_encoder_decoder:
+            # A step selects the features in order and compares a repeat's
+            # count with its first; the budget tests count the repeat once.
+            num_embeds: dict[str, int] = {}
+            for feature in request.mm_features:
+                count = feature.mm_position.get_num_embeds()
+                first = num_embeds.setdefault(feature.identifier, count)
+                if first != count:
+                    return RequestError(
+                        code="validation_error",
+                        message="The input repeats the multimodal identifier "
+                        f"{feature.identifier!r} with {first} and {count} embeddings",
+                    )
         num_tokens = request.num_prompt_tokens
         for name, budget in (
             ("token budget", self.max_num_scheduled_tokens),
@@ -361,7 +376,10 @@ class InputDrivenSchedulerMixin:
         `request` where the walk reaches it: a running stream's held input,
         or a waiting first input or plain request."""
         # @spec PSTATE-INPUT-015
-        if request.request_id in self.kv_allocation_error_reqs:
+        if (
+            request.request_id in self.kv_allocation_error_reqs
+            or request.request_id in self.rejected_input_reqs
+        ):
             return False
         if request.status == RequestStatus.RUNNING:
             return self._pause_state != PauseState.PAUSED_ALL
@@ -429,11 +447,11 @@ class InputDrivenSchedulerMixin:
         other running streams in the order of `running`, then the inputs of
         the other requests in the waiting queue in its order.
 
-        The walk passes over an input that is not eligible, schedules whole
-        each eligible input that fits and stops at the first eligible input
-        that does not fit. The eligible inputs it leaves unscheduled are
-        deferred and take their place among deferred inputs in precedence
-        order.
+        The walk passes over an input that is not eligible or that core
+        rejects, schedules whole each eligible input that fits and stops at
+        the first eligible input that does not fit. The eligible inputs it
+        leaves unscheduled are deferred and take their place among deferred
+        inputs in precedence order.
         """
         # @spec PSTATE-INPUT-011 PSTATE-INPUT-032 PSTATE-INPUT-016
         # @spec PSTATE-ASYNC-007 PSTATE-DECL-038
@@ -469,9 +487,12 @@ class InputDrivenSchedulerMixin:
         removes from the queue.
 
         Returns:
-            Whether the input fits the step. An input that fits but whose KV
-            allocation fails is not scheduled, and its request is recorded in
-            `kv_allocation_error_reqs`.
+            Whether the input fits the step or is rejected, so that the walk
+            continues past it. An input that fits but whose KV allocation
+            fails is not scheduled, and its request is recorded in
+            `kv_allocation_error_reqs`; an input that reuses a cached
+            identifier with another embedding count is not scheduled, and its
+            request is recorded in `rejected_input_reqs`.
 
         """
         # @spec PSTATE-INPUT-007 PSTATE-INPUT-027 PSTATE-INPUT-033
@@ -507,7 +528,9 @@ class InputDrivenSchedulerMixin:
             )
             if num_encoded_tokens != num_new_tokens:
                 self._undo_encoder_selection(request, evictable, num_evicted)
-                return False
+                # @spec PSTATE-END-014: a rejected input neither fits nor stops
+                # the walk, and its request is no longer eligible.
+                return request.request_id in self.rejected_input_reqs
         num_encoder_tokens = 0
         if self.is_encoder_decoder and encoder_inputs_to_schedule:
             num_encoder_tokens = sum(

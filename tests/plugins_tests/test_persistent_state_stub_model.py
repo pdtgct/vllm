@@ -260,6 +260,10 @@ class _InputDrivenZeroBoundStub(stub.StubInputDrivenPersistentStateForCausalLM):
     persistent_state_max_row_output_tokens = 0
 
 
+class _InputDrivenLanguageDetectionStub(stub.StubInputDrivenPersistentStateForCausalLM):
+    supports_explicit_language_detection = True
+
+
 # @spec PSTATE-DECL-020
 @pytest.mark.parametrize(
     ("model_cls", "attribute"),
@@ -267,15 +271,19 @@ class _InputDrivenZeroBoundStub(stub.StubInputDrivenPersistentStateForCausalLM):
         (_InputDrivenChunkedStub, "persistent_state_chunked_prefill"),
         (_InputDrivenUnboundedStub, "persistent_state_max_row_output_tokens"),
         (_InputDrivenZeroBoundStub, "persistent_state_max_row_output_tokens"),
+        (_InputDrivenLanguageDetectionStub, "supports_explicit_language_detection"),
     ],
 )
 def test_configuration_refuses_an_input_driven_model_it_cannot_serve(
     model_cls, attribute
 ):
-    """Chunked prefill splits the input one row applies whole, and the row
-    bound sizes every row's output."""
+    """Chunked prefill splits the input one row applies whole, the row bound
+    sizes every row's output, and the speech-to-text routes send a model of
+    the mode no language-detection request."""
     load_general_plugins()
-    with pytest.raises(ValueError, match=attribute):
+    with pytest.raises(
+        ValueError, match=rf"{attribute}.*is not supported for this model"
+    ):
         _config_for(model_cls)
 
 

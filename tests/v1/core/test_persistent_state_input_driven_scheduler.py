@@ -20,7 +20,6 @@ import pytest
 
 import vllm.v1.core.sched.scheduler as scheduler_module
 from vllm.logger import _print_warning_once
-from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -40,11 +39,17 @@ from .persistent_state_history import (
     retained_bytes,
 )
 from .test_persistent_state_scheduler import (
+    CACHED_EMBEDS,
+    CACHED_IMAGE,
+    ENCODER_CACHE,
     EOS,
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
+    LARGE,
+    LLAVA,
     MAX_MODEL_LEN,
     REPEATS,
+    REUSED_EMBEDS,
     ROW_BOUND,
     STOP_TOKEN,
     TOKEN,
@@ -53,10 +58,13 @@ from .test_persistent_state_scheduler import (
     encoder_decoder,
     fail_allocation,
     free_blocks,
+    image_scheduler,
+    leave_in_encoder_cache,
     make_scheduler,
     new_request_data,
     open_input_driven,
     over_the_encoder_compute_budget,
+    reusing_cached_image,
     rows_runner_output,
     rows_step,
     sent_state_pages,
@@ -65,37 +73,19 @@ from .test_persistent_state_scheduler import (
     terminal_output,
     update,
     with_audio,
+    with_images,
 )
 
 pytestmark = pytest.mark.cpu_test
 
-LLAVA = "llava-hf/llava-1.5-7b-hf"
 BUDGET = 16
 """A token budget below `MAX_MODEL_LEN`, so that it binds before the length."""
-LARGE = {"max_model_len": 1024, "max_num_batched_tokens": 2048}
-"""Room for inputs whose images exceed the smallest llava encoder cache."""
-ENCODER_CACHE = 600
-"""An encoder cache just above one llava image, below the input budget."""
 
 
 def input_driven(monkeypatch, *, facts=None, **kwargs):
     """A scheduler for an input-driven model; `kwargs` go to `make_scheduler`."""
     return make_scheduler(
         monkeypatch, facts={**INPUT_DRIVEN_FACTS, **(facts or {})}, **kwargs
-    )
-
-
-def with_images(
-    req_id: str, prompt: int | list[int], *images: tuple[str, int, int], **kwargs
-) -> Request:
-    """`stream_input` whose prompt holds `images`, each an identifier, an offset
-    and a length."""
-    return stream_input(
-        req_id,
-        prompt,
-        mm_hashes_list=[[identifier for identifier, _, _ in images]],
-        mm_positions=[[PlaceholderRange(offset=o, length=n) for _, o, n in images]],
-        **kwargs,
     )
 
 
@@ -748,6 +738,194 @@ def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
     assert second.scheduled_encoder_inputs == {"r": [0]}
 
 
+# @spec PSTATE-END-014 PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_input_rejected_in_the_walk_neither_stops_the_step_nor_waits(monkeypatch):
+    """`a`'s first input reuses the cached image's identifier with another
+    embedding count. The step schedules none of it and does not defer it, and
+    runs `b`'s first input behind it."""
+    scheduler = image_scheduler(monkeypatch)
+    request = open_input_driven(
+        scheduler, "a", reusing_cached_image("a", continuation=True)
+    )
+    open_input_driven(scheduler, "b", 4)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"b": 4}
+    assert request not in scheduler.deferred_inputs
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-007
+def test_rejected_input_keeps_no_encoder_cache_reference(monkeypatch):
+    """Guard: passes on the base. `a`'s input hits `hit-image` in the encoder
+    cache and then reuses the cached image's identifier with another embedding
+    count; once the step has rejected the input, no request references either
+    entry and both stay cached."""
+    scheduler = image_scheduler(monkeypatch)
+    leave_in_encoder_cache(scheduler, "hit-image", 100)
+    request = open_input_driven(
+        scheduler,
+        "a",
+        with_images(
+            "a",
+            320,
+            ("hit-image", 5, 100),
+            (CACHED_IMAGE, 110, REUSED_EMBEDS),
+            continuation=True,
+        ),
+    )
+    manager = scheduler.encoder_cache_manager
+
+    scheduler.schedule()
+
+    assert not manager.get_cached_input_ids(request)
+    assert manager.cached == {CACHED_IMAGE: set(), "hit-image": set()}
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-011 PSTATE-INPUT-032
+def test_input_that_does_not_fit_the_token_budget_is_deferred_not_rejected(
+    monkeypatch,
+):
+    """Guard: passes on the base. `b`'s input leaves too little of the token
+    budget for `a`'s, which reuses the cached image's identifier with another
+    embedding count, so the step defers `a`'s input without selecting its
+    features. The next step reaches them and ends `a`."""
+    scheduler = image_scheduler(monkeypatch, max_num_scheduled_tokens=400)
+    open_input_driven(scheduler, "b", 250)
+    request = open_input_driven(
+        scheduler, "a", reusing_cached_image("a", continuation=True)
+    )
+
+    output, outputs = rows_step(scheduler)
+
+    assert output.num_scheduled_tokens == {"b": 250}
+    assert request in scheduler.deferred_inputs
+    assert not published(outputs, "a")
+    _, outputs = rows_step(scheduler)
+    ending = terminal_output(outputs, "a")
+    assert ending.finish_reason == FinishReason.ERROR
+
+
+def _image_behind_a_full_cache(scheduler, req_id: str, *images) -> Request:
+    """Run `b`'s input, whose image takes the encoder cache's free slots
+    beside the cached image's entry, then open `req_id` with an input of
+    `images` and `c` with an input of 4 tokens behind it.
+
+    Returns:
+        The request the scheduler holds for `req_id`.
+
+    """
+    open_input_driven(
+        scheduler,
+        "b",
+        with_images(
+            "b",
+            260,
+            ("b-image", 5, ENCODER_CACHE - CACHED_EMBEDS),
+            continuation=True,
+        ),
+    )
+    request = open_input_driven(
+        scheduler, req_id, with_images(req_id, 600, *images, continuation=True)
+    )
+    open_input_driven(scheduler, "c", 4)
+    return request
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-011
+def test_feature_that_does_not_fit_hides_a_later_reused_identifier(monkeypatch):
+    """Guard: passes on the base. `a`'s first image needs more of the encoder
+    cache than `b`'s image leaves, even with the cached image's entry evicted,
+    and its second reuses the cached image's identifier with another embedding
+    count. The step stops at `a`'s first image: it defers the input, keeps the
+    entry, does not reach `c`, and ends nothing."""
+    scheduler = image_scheduler(monkeypatch, max_num_seqs=3)
+    request = _image_behind_a_full_cache(
+        scheduler, "a", ("a-image", 5, 380), (CACHED_IMAGE, 390, REUSED_EMBEDS)
+    )
+
+    output, outputs = rows_step(scheduler)
+
+    assert output.num_scheduled_tokens == {"b": 260}
+    assert request in scheduler.deferred_inputs
+    assert CACHED_IMAGE in scheduler.encoder_cache_manager.cached
+    assert not published(outputs, "a")
+    assert not request.is_finished()
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-011
+def test_reused_identifier_reached_before_a_feature_that_does_not_fit_is_rejected(
+    monkeypatch,
+):
+    """`a`'s first image reuses the cached image's identifier with another
+    embedding count, and its second needs more of the encoder cache than
+    `b`'s image leaves. The step rejects the input at its first image and runs
+    `c`'s input behind it."""
+    scheduler = image_scheduler(monkeypatch, max_num_seqs=3)
+    request = _image_behind_a_full_cache(
+        scheduler, "a", (CACHED_IMAGE, 5, REUSED_EMBEDS), ("a-image", 210, 380)
+    )
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"b": 260, "c": 4}
+    assert request not in scheduler.deferred_inputs
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-011
+@pytest.mark.parametrize("hit", [False, True], ids=["allocated", "hit"])
+def test_input_reusing_an_identifier_the_step_references_is_rejected(monkeypatch, hit):
+    """`b`'s input, earlier in the step, references an encoder-cache entry:
+    one it allocates for `shared` with 100 embeddings, or the cached image's,
+    which it hits with the entry's count. `a`'s input gives the identifier
+    150 embeddings: the step rejects it and runs `c`'s input behind it."""
+    scheduler = image_scheduler(monkeypatch, max_num_seqs=3)
+    identifier, count = (CACHED_IMAGE, CACHED_EMBEDS) if hit else ("shared", 100)
+    image = with_images("b", count + 10, (identifier, 5, count), continuation=True)
+    open_input_driven(scheduler, "b", image)
+    request = open_input_driven(
+        scheduler, "a", with_images("a", 160, (identifier, 5, 150), continuation=True)
+    )
+    open_input_driven(scheduler, "c", 4)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"b": count + 10, "c": 4}
+    assert request not in scheduler.deferred_inputs
+
+
+# @spec PSTATE-END-014 PSTATE-INPUT-032 PSTATE-INPUT-016
+def test_deferred_input_that_a_later_step_rejects_leaves_the_deferred_inputs(
+    monkeypatch,
+):
+    """Under async scheduling `d`'s second input leaves too little of the
+    token budget for `a`'s, which reuses the cached image's identifier with
+    another embedding count, so `a`'s input is deferred. The next step rejects
+    it while `a`'s first row is in flight: the input leaves the deferred
+    inputs at once, `e`'s input behind it runs, and the step after schedules
+    nothing of `a`."""
+    scheduler = image_scheduler(
+        monkeypatch,
+        max_num_seqs=3,
+        max_num_scheduled_tokens=400,
+        async_scheduling=True,
+    )
+    open_input_driven(scheduler, "d", 4, 250)
+    request = open_input_driven(
+        scheduler, "a", 4, reusing_cached_image("a", continuation=True)
+    )
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 4, "a": 4}
+    assert scheduler.schedule().num_scheduled_tokens == {"d": 250}
+    assert request in scheduler.deferred_inputs
+    open_input_driven(scheduler, "e", 4)
+
+    output = scheduler.schedule()
+
+    assert request not in scheduler.deferred_inputs
+    assert output.num_scheduled_tokens == {"e": 4}
+    assert "a" not in scheduler.schedule().num_scheduled_tokens
+
+
 # @spec PSTATE-INPUT-007
 def test_first_input_is_never_chunked(monkeypatch):
     """`b`'s first input does not fit the budget `a`'s leaves; it runs whole
@@ -1227,22 +1405,6 @@ def test_stream_keeps_its_admission_priority_whatever_its_inputs_carry(
 
 
 # Declaration
-
-
-# @spec PSTATE-DECL-037
-@pytest.mark.parametrize("mode", ["input_driven", "turn"])
-def test_nonzero_watermark_is_refused_only_for_an_input_driven_model(monkeypatch, mode):
-    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
-    if mode == "turn":
-        scheduler = make_scheduler(monkeypatch, facts=facts, watermark=0.01)
-        assert scheduler.scheduler_config.watermark == 0.01
-    else:
-        with pytest.raises(
-            ValueError,
-            match=r"--watermark \(SchedulerConfig\.watermark\) "
-            "is not supported for this model",
-        ):
-            make_scheduler(monkeypatch, facts=facts, watermark=0.01)
 
 
 # @spec PSTATE-DECL-038 PSTATE-INPUT-011

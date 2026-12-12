@@ -1116,6 +1116,12 @@ def _stream_mode(model: type[nn.Module]) -> Literal["turn", "input_driven"]:
             "persistent_state_chunked_prefill is not supported for this model: "
             f"{name} declares persistent_state_stream_mode='input_driven'"
         )
+    if getattr(model, "supports_explicit_language_detection", False):
+        # A model of the mode identifies the language inside the stream.
+        raise ValueError(
+            "supports_explicit_language_detection is not supported for this "
+            f"model: {name} declares persistent_state_stream_mode='input_driven'"
+        )
     bound = getattr(model, "persistent_state_max_row_output_tokens", None)
     if not isinstance(bound, int) or isinstance(bound, bool) or bound < 1:
         raise ValueError(

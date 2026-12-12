@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.outputs import RequestError
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.metrics.stats import SchedulerStats
     from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -164,8 +164,11 @@ class SchedulerInterface(ABC):
         parked, or return the refusal reason having changed nothing."""
         raise NotImplementedError
 
-    def stream_admission_refusal(self) -> str | None:
-        """Why a new persistent-state stream cannot be admitted now, or None."""
+    def stream_admission_refusal(
+        self, *, request: "Request | EngineCoreRequest | None" = None
+    ) -> str | None:
+        """Why a new persistent-state stream `request` cannot be admitted now,
+        or None."""
         raise NotImplementedError
 
     def open_stream(self, request: "Request") -> str | None:

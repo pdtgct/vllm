@@ -56,6 +56,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.request_queue import (
+    PriorityRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
@@ -66,6 +67,7 @@ from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
     EngineCoreOutputs,
+    EngineCoreRequest,
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
@@ -337,6 +339,9 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         # Requests whose KV allocation failed, to finish as per-request errors
         # in update_from_output.
         self.kv_allocation_error_reqs: dict[str, RequestError] = {}
+        # Input-driven requests whose input reused a cached identifier with
+        # another embedding count, to finish once no row is in flight.
+        self.rejected_input_reqs: dict[str, RequestError] = {}
         # The step state of an input-driven model's scheduling.
         self._input_step = InputStep() if self.input_driven else None
 
@@ -1164,9 +1169,24 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
+            # Resumed sessions left in self.waiting, counted when the scan first
+            # draws from self.waiting.
+            # Only a state model admits a stream before its first input.
+            num_first_inputs: int | None = None if self.has_unrecomputable_state else 0
+
+            def take_request(from_queue: RequestQueue) -> Request:
+                nonlocal num_first_inputs
+                popped = from_queue.pop_request()
+                if (
+                    num_first_inputs
+                    and from_queue is self.waiting
+                    and popped in self.resumed_streaming_sessions
+                ):
+                    num_first_inputs -= 1
+                return popped
 
             def skip_request(from_queue: RequestQueue) -> None:
-                request_to_skip = from_queue.pop_request()
+                request_to_skip = take_request(from_queue)
                 self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
@@ -1211,6 +1231,13 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     not loads_only and input_budget <= draft_slots
                 ):
                     break
+                if request_queue is self.waiting and num_first_inputs is None:
+                    # A state stream's first input waits in self.waiting; a
+                    # resumed session holding blocks waits in kv_holding_waiting.
+                    num_first_inputs = sum(
+                        not self._holds_kv_blocks(session)
+                        for session in self.resumed_streaming_sessions
+                    )
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
@@ -1440,6 +1467,16 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 if waits_for_slot and request_queue is self.kv_holding_waiting:
                     # Resumed sessions behind it need no free slot.
                     skip_request(request_queue)
+                    continue
+                if (
+                    waits_for_slot
+                    and request_queue is self.waiting
+                    and num_first_inputs
+                ):
+                    # @spec PSTATE-ADMIT-033: a first input behind it needs no
+                    # free slot. It keeps its place and is not skipped waiting.
+                    self.deferred_waiting.discard(request)
+                    step_skipped_waiting.appendleft(take_request(request_queue))
                     continue
                 if (
                     (
@@ -1731,7 +1768,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                request = request_queue.pop_request()
+                request = take_request(request_queue)
                 self.deferred_waiting.discard(request)
                 self.resumed_streaming_sessions.discard(request)
                 self.running.append(request)
@@ -2124,7 +2161,23 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         # Update block hashes for the new tokens.
         session.update_block_hashes()
         session.num_prompt_tokens = len(session.prompt_token_ids)
+        # @spec PSTATE-ADMIT-033: a priority heap orders a waiting state stream
+        # by its arrival time, so the stream leaves the heap while it changes.
+        heap: RequestQueue | None = None
+        if (
+            self.has_unrecomputable_state
+            and self.policy == SchedulingPolicy.PRIORITY
+            and session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        ):
+            heap = (
+                self.kv_holding_waiting
+                if self._holds_kv_blocks(session)
+                else self.waiting
+            )
+            heap.remove_request(session)
         session.arrival_time = update.arrival_time
+        if heap is not None:
+            heap.add_request(session)
         if not self.input_driven:
             # @spec PSTATE-DECL-028 PSTATE-DECL-029: an input-driven stream keeps
             # its admission parameters as its snapshot.
@@ -2320,7 +2373,18 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             input_id,
             requested_num_encoder_embeds,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        if self.input_driven:
+            # @spec PSTATE-END-014: the cached count describes another
+            # request's item, so only the server log carries it.
+            self.rejected_input_reqs[request.request_id] = RequestError(
+                code="validation_error",
+                message=f"The input's multimodal identifier {identifier!r}, with "
+                f"{requested_num_encoder_embeds} embeddings, names a cached item "
+                "of another embedding count",
+                retryable=False,
+            )
+        else:
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
         return True
 
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
@@ -3013,6 +3077,14 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
         request_errors.update(kv_allocation_error_reqs)
+        if self.input_driven:
+            # @spec PSTATE-END-014 PSTATE-ADMIT-014: a rejected input ends its
+            # request behind the output of its last row in flight; that row's
+            # failure or overflow, recorded below, replaces the error.
+            for req_id, error in list(self.rejected_input_reqs.items()):
+                if self.requests[req_id].num_in_flight_tokens == 0:
+                    request_errors[req_id] = error
+                    del self.rejected_input_reqs[req_id]
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3571,7 +3643,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         """Admit `request` as a parked state stream with an empty prompt, or
         return the refusal reason having changed nothing."""
         # @spec PSTATE-ADMIT-001 PSTATE-ADMIT-002
-        if (reason := self.stream_admission_refusal()) is not None:
+        if (reason := self.stream_admission_refusal(request=request)) is not None:
             return reason
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         request.streaming_queue = deque()
@@ -3582,13 +3654,38 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             request.record_event(EngineCoreEventType.QUEUED)
         return None
 
-    def stream_admission_refusal(self) -> str | None:
-        """Why a new state stream cannot be admitted now, or None."""
+    def stream_admission_refusal(
+        self, *, request: Request | EngineCoreRequest | None = None
+    ) -> str | None:
+        """Why a new state stream cannot be admitted now, or None.
+
+        Args:
+            request: The stream to admit. Under the priority policy only the
+                waiting single requests whose priority is at most its own
+                count against it; without it, every waiting request counts.
+
+        """
         # @spec PSTATE-ADMIT-004: the row holders and the single requests that
-        # wait for a row, each in `running` or in one waiting queue.
+        # wait for a row ahead of the stream.
         if self._pause_state != PauseState.UNPAUSED:
             return "engine_paused"
-        if sum(self.get_request_counts()) >= self.max_num_active_reqs:
+        if request is None or self.policy != SchedulingPolicy.PRIORITY:
+            # Each request in `running` or in one waiting queue.
+            num_counted = sum(self.get_request_counts())
+        else:
+            # A state model's single requests wait only in `waiting`. One
+            # unordered pass over the heap: the queue's iterator sorts a copy.
+            assert isinstance(self.waiting, PriorityRequestQueue)
+            num_counted = (
+                len(self.running)
+                + self.num_waiting_for_streaming_input
+                + len(self.resumed_streaming_sessions)
+                + sum(
+                    not waiting.resumable and waiting.priority <= request.priority
+                    for waiting in self.waiting._heap
+                )
+            )
+        if num_counted >= self.max_num_active_reqs:
             return "active_limit"
         return None
 
@@ -3612,7 +3709,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         `admit_stream`, with that input as its first, or return the refusal
         reason having changed nothing."""
         # @spec PSTATE-ADMIT-018
-        if (reason := self.stream_admission_refusal()) is not None:
+        if (reason := self.stream_admission_refusal(request=request)) is not None:
             return reason
         self.add_request(request)
         if request.is_finished():
@@ -3730,6 +3827,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         self.deferred_inputs.pop(request, None)
         request_id = request.request_id
         self.kv_allocation_error_reqs.pop(request_id, None)
+        self.rejected_input_reqs.pop(request_id, None)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)

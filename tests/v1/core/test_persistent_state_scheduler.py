@@ -429,6 +429,72 @@ def with_audio(req_id: str, identifier: str, num_embeds: int, **kwargs) -> Reque
     return request
 
 
+LLAVA = "llava-hf/llava-1.5-7b-hf"
+LARGE = {"max_model_len": 1024, "max_num_batched_tokens": 2048}
+"""Room for inputs whose images exceed the smallest llava encoder cache."""
+ENCODER_CACHE = 600
+"""An encoder cache just above one llava image, below the input budget."""
+CACHED_IMAGE = "cached-image"
+"""An image that `image_scheduler` leaves in the encoder cache with
+`CACHED_EMBEDS` embeddings."""
+CACHED_EMBEDS = 350
+REUSED_EMBEDS = 200
+"""The embedding count that `reusing_cached_image` gives `CACHED_IMAGE`."""
+
+
+def with_images(
+    req_id: str, prompt: int | list[int], *images: tuple[str, int, int], **kwargs
+) -> Request:
+    """`stream_input` whose prompt holds `images`, each an identifier, an offset
+    and a length."""
+    return stream_input(
+        req_id,
+        prompt,
+        mm_hashes_list=[[identifier for identifier, _, _ in images]],
+        mm_positions=[[PlaceholderRange(offset=o, length=n) for _, o, n in images]],
+        **kwargs,
+    )
+
+
+def leave_in_encoder_cache(scheduler, identifier: str, num_embeds: int) -> None:
+    """Run a plain request whose image is `identifier` with `num_embeds`
+    embeddings, so that the encoder cache holds the image and no request
+    references it."""
+    owner = with_images(
+        f"{identifier}-owner",
+        num_embeds + 10,
+        (identifier, 5, num_embeds),
+        resumable=False,
+    )
+    scheduler.add_request(owner)
+    rows_step(scheduler)
+    assert owner.is_finished()
+
+
+def image_scheduler(monkeypatch: pytest.MonkeyPatch, **kwargs):
+    """A scheduler of an input-driven llava model whose encoder cache of
+    `ENCODER_CACHE` embeddings holds `CACHED_IMAGE` (`leave_in_encoder_cache`);
+    `kwargs` go to `make_scheduler`."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model=LLAVA,
+        encoder_cache_size=ENCODER_CACHE,
+        **{**LARGE, **kwargs},
+    )
+    leave_in_encoder_cache(scheduler, CACHED_IMAGE, CACHED_EMBEDS)
+    return scheduler
+
+
+def reusing_cached_image(req_id: str, **kwargs) -> Request:
+    """An input whose one image, at offset 5 of a prompt 10 tokens longer,
+    reuses `CACHED_IMAGE` with `REUSED_EMBEDS` embeddings, a count that
+    differs from the encoder-cache entry's; `kwargs` go to `stream_input`."""
+    return with_images(
+        req_id, REUSED_EMBEDS + 10, (CACHED_IMAGE, 5, REUSED_EMBEDS), **kwargs
+    )
+
+
 # Preservation
 
 
@@ -1553,12 +1619,13 @@ def _hold_row(scheduler, kind: str, req_id: str) -> None:
         ("single", "admitted"),
     ],
 )
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
 def test_admission_counts_row_holders_and_waiting_single_requests(
-    monkeypatch, first, second
+    monkeypatch, first, second, policy
 ):
     """A single request that waits for an active row counts as a row
     holder does."""
-    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2, scheduling_policy=policy)
     _hold_row(scheduler, first, "a")
     _hold_row(scheduler, second, "b")
 
@@ -1570,45 +1637,122 @@ def test_admission_counts_row_holders_and_waiting_single_requests(
     assert scheduler.admit_stream(admission_request("c")) is None
 
 
-def _open(scheduler, opener: str, req_id: str) -> str | None:
-    """Ask core to admit the stream `req_id` through `admit_stream` or an ADD
-    that opens it with a 4-token input."""
-    if opener == "admit_stream":
-        return scheduler.admit_stream(admission_request(req_id))
-    return scheduler.open_stream(stream_input(req_id, 4))
+def _open(
+    scheduler,
+    opener: str,
+    req_id: str,
+    priority: int = 0,
+    arrival_time: float = 0.0,
+) -> str | None:
+    """Ask core to admit the stream `req_id` of `priority` and `arrival_time`
+    through `admit_stream` or an ADD that opens it with a 4-token input."""
+    admitted = opener == "admit_stream"
+    stream = admission_request(req_id) if admitted else stream_input(req_id, 4)
+    stream.priority = priority
+    stream.arrival_time = arrival_time
+    return (scheduler.admit_stream if admitted else scheduler.open_stream)(stream)
 
 
-# @spec PSTATE-ADMIT-004 PSTATE-ADMIT-018 PSTATE-INPUT-015
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
-@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
-@pytest.mark.parametrize("mode", ["turn", "input_driven"])
-def test_stream_is_refused_the_row_a_waiting_single_request_takes_next(
-    monkeypatch, mode, opener, policy
-):
-    """`a` and `b` hold both active rows, so the single request `x` waits.
-    The row that `b` frees is `x`'s: `c` is refused while `x` waits for it and
-    admitted once `x` has run and finished. Under the priority policy `c`
-    outranks `x` and is refused all the same."""
-    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
-    scheduler = make_scheduler(
-        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy=policy
-    )
+def _wait_for_the_row_b_frees(scheduler) -> Request:
+    """Admit `a` and `b`, which hold both active rows, add the single request
+    `x` of priority 1 and arrival time 1, which waits for a row, and free
+    `b`'s row.
+
+    Returns:
+        `x`, which finishes in the step that runs it.
+
+    """
     for req_id in ("a", "b"):
         assert scheduler.admit_stream(admission_request(req_id)) is None
     single = stream_input("x", 4, resumable=False, max_tokens=1)
     single.priority = 1
+    single.arrival_time = 1.0
     scheduler.add_request(single)
     output, _ = step(scheduler)
     assert "x" not in output.num_scheduled_tokens
-
     scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
-    assert _open(scheduler, opener, "c") == "active_limit"
+    return single
+
+
+# @spec PSTATE-ADMIT-004 PSTATE-ADMIT-018 PSTATE-INPUT-015
+@pytest.mark.parametrize(
+    ("policy", "priority"),
+    [("fcfs", 0), ("priority", 1), ("priority", 2)],
+    ids=["fcfs", "equal_priority", "lower_priority"],
+)
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_stream_is_refused_the_row_a_waiting_single_request_takes_next(
+    monkeypatch, mode, opener, policy, priority
+):
+    """The row that `b` frees is `x`'s: `c`, which arrives before `x`, is
+    refused while `x` waits for it and admitted once `x` has run and finished.
+    Under first-come-first-served every waiting single request counts. Under
+    the priority policy `x` counts when its priority is at most `c`'s: an
+    equal priority counts it whatever the arrival order, and so does a
+    higher one."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy=policy
+    )
+    single = _wait_for_the_row_b_frees(scheduler)
+
+    assert _open(scheduler, opener, "c", priority) == "active_limit"
     assert "c" not in scheduler.requests
 
     output, _ = step(scheduler)
     assert output.num_scheduled_tokens == {"x": 4}
     assert single.is_finished()
-    assert _open(scheduler, opener, "c") is None
+    assert _open(scheduler, opener, "c", priority) is None
+
+
+# @spec PSTATE-ADMIT-004 PSTATE-ADMIT-018
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_stream_that_outranks_a_waiting_single_request_is_admitted_past_it(
+    monkeypatch, mode, opener
+):
+    """Under the priority policy `c`, of priority 0, precedes `x`, of priority
+    1, in the waiting queue's order, so `x` does not count against `c`'s
+    admission to the row that `b` frees."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy="priority"
+    )
+    _wait_for_the_row_b_frees(scheduler)
+
+    assert _open(scheduler, opener, "c", priority=0, arrival_time=2.0) is None
+    assert "c" in scheduler.requests
+
+
+# @spec PSTATE-ADMIT-004 PSTATE-ADMIT-018
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_row_holders_of_any_priority_count_against_a_stream(monkeypatch, mode, opener):
+    """Guard: passes on the base. Under the priority policy `a` and `b`, of
+    priority 5, hold both active rows, and `c`, of priority 0, is refused."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy="priority"
+    )
+    for req_id in ("a", "b"):
+        assert _open(scheduler, opener, req_id, priority=5) is None
+
+    assert _open(scheduler, opener, "c", priority=0) == "active_limit"
+    assert "c" not in scheduler.requests
+
+
+def _single_with_grammar(req_id: str) -> Request:
+    """A single request whose regex grammar has not compiled."""
+    params = SamplingParams(
+        max_tokens=100,
+        output_kind=RequestOutputKind.DELTA,
+        structured_outputs=StructuredOutputsParams(regex="a+"),
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=[req_id], sampling_params=params
+    )
+    return request
 
 
 # @spec PSTATE-ADMIT-033 PSTATE-ADMIT-004
@@ -1619,14 +1763,7 @@ def test_turn_single_request_passes_one_whose_grammar_is_not_ready(monkeypatch):
     and `z` waits."""
     scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
     assert scheduler.admit_stream(admission_request("a")) is None
-    params = SamplingParams(
-        max_tokens=100,
-        output_kind=RequestOutputKind.DELTA,
-        structured_outputs=StructuredOutputsParams(regex="a+"),
-    )
-    (pending,) = create_requests(
-        num_requests=1, num_tokens=4, req_ids=["x"], sampling_params=params
-    )
+    pending = _single_with_grammar("x")
     scheduler.add_request(pending)
     assert pending.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
     assert scheduler.admit_stream(admission_request("c")) == "active_limit"
@@ -1719,6 +1856,221 @@ def test_turn_single_request_passes_one_the_step_holds_back(monkeypatch, cause):
 
     assert output.num_scheduled_tokens == expected
     assert held_back.status == RequestStatus.WAITING
+
+
+def _first_inputs_behind_a_single_request(scheduler, opener: str) -> Request:
+    """Under the priority policy, give the streams `s1` and `s2`, of priority
+    1, both active rows and first inputs, through `admit_stream` and an input
+    each or through opening ADDs, and add the single request `x`, of priority
+    0, which waits for a row ahead of both first inputs.
+
+    Returns:
+        `x`.
+
+    """
+    for req_id in ("s1", "s2"):
+        stream = stream_input(req_id, 0 if opener == "admit_stream" else 4)
+        stream.priority = 1
+        if opener == "admit_stream":
+            assert scheduler.admit_stream(stream) is None
+        else:
+            assert scheduler.open_stream(stream) is None
+    single = stream_input("x", 4, resumable=False)
+    single.priority = 0
+    scheduler.add_request(single)
+    if opener == "admit_stream":
+        for req_id in ("s1", "s2"):
+            scheduler.add_request(update(req_id, 4))
+    return single
+
+
+# @spec PSTATE-ADMIT-033
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+def test_turn_single_request_waiting_for_a_row_passes_for_first_inputs(
+    monkeypatch, opener
+):
+    """`x` outranks the streams that hold both active rows and waits for one.
+    The step passes over `x` and runs both first inputs behind it; `x` keeps
+    its place and takes the row that `s1` frees."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    single = _first_inputs_behind_a_single_request(scheduler, opener)
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"s1": 4, "s2": 4}
+    assert single.status == RequestStatus.WAITING
+    scheduler.finish_requests("s1", RequestStatus.FINISHED_ABORTED)
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"s2": 1, "x": 4}
+
+
+# @spec PSTATE-ADMIT-033
+def test_turn_single_request_whose_grammar_compiled_passes_for_a_first_input(
+    monkeypatch,
+):
+    """`x`'s grammar is compiling, so `y` takes the last free row ahead of it.
+    Once the grammar is ready `x` waits for a row, and the step passes over it
+    to run the first input of `s`, which was admitted after `x`. `x` then counts
+    as waiting, not skipped. `x` keeps its place ahead of `z`, which arrived
+    after `y` ran, and takes the row that `y` frees."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+    pending = _single_with_grammar("x")
+    scheduler.add_request(pending)
+    assert pending.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert scheduler.admit_stream(admission_request("s")) is None
+    scheduler.add_request(stream_input("y", 4, resumable=False))
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"y": 4}
+    scheduler.add_request(stream_input("z", 4, resumable=False))
+
+    pending.structured_output_request.grammar = _ReadyGrammar()
+    scheduler.add_request(update("s", 4))
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 1, "s": 4}
+    assert pending.status == RequestStatus.WAITING
+    stats = scheduler.make_stats()
+    assert pending not in scheduler.deferred_waiting
+    assert (stats.num_waiting_reqs, stats.num_skipped_waiting_reqs) == (2, 0)
+    scheduler.finish_requests("y", RequestStatus.FINISHED_ABORTED)
+    output, _ = step(scheduler)
+    assert "x" in output.num_scheduled_tokens
+    assert "z" not in output.num_scheduled_tokens
+
+
+# @spec PSTATE-ADMIT-033
+def test_turn_first_input_keeps_the_priority_order_of_the_waiting_queue(
+    monkeypatch,
+):
+    """At one priority the streams `a`, `s` and `w` are admitted, the single
+    requests `x`, `y` and `z` then wait, and one active row is free. `s` sits
+    above `x` in the priority queue when its first input arrives, the latest of
+    all; `x`, the earliest single request, still takes the free row."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=4, scheduling_policy="priority"
+    )
+    for arrival, req_id in enumerate(("a", "s", "w")):
+        stream = admission_request(req_id)
+        stream.arrival_time = float(arrival)
+        assert scheduler.admit_stream(stream) is None
+    for arrival, req_id in enumerate(("x", "y", "z"), start=3):
+        single = stream_input(req_id, 4, resumable=False)
+        single.arrival_time = float(arrival)
+        scheduler.add_request(single)
+    first_input = update("s", 4)
+    first_input.arrival_time = 6.0
+    scheduler.add_request(first_input)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"x": 4, "s": 4}
+
+
+# @spec PSTATE-ADMIT-033
+def test_turn_parked_streams_take_rows_in_the_arrival_order_of_their_inputs(
+    monkeypatch,
+):
+    """Under the priority policy the streams `a`, `b` and `c` park after a turn,
+    holding their pages. Their next inputs arrive with reversed arrival times,
+    `c`'s earliest. The queue of parked streams then yields `c` first, and the
+    step runs all three in the arrival order of their inputs."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=4, scheduling_policy="priority"
+    )
+    streams = [open_stream(scheduler, req_id, 4, [EOS]) for req_id in "abc"]
+    for stream in streams:
+        assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert stream in scheduler.kv_holding_waiting
+    for req_id, arrival in zip("abc", (300.0, 200.0, 100.0)):
+        next_input = update(req_id, 2)
+        next_input.arrival_time = arrival
+        scheduler.add_request(next_input)
+
+    assert scheduler.kv_holding_waiting.peek_request() is streams[2]
+    output, _ = step(scheduler)
+    assert set(output.num_scheduled_tokens) == {"a", "b", "c"}
+    assert [request.request_id for request in scheduler.running] == ["c", "b", "a"]
+
+
+# @spec PSTATE-ADMIT-033
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+def test_turn_first_inputs_behind_a_single_request_wait_under_paused_new(
+    monkeypatch, opener
+):
+    """Guard: passes on the base. Under `PAUSED_NEW` a step takes nothing from
+    the waiting queue, so no first input runs."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    _first_inputs_behind_a_single_request(scheduler, opener)
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+
+    output, _ = step(scheduler)
+
+    assert not output.num_scheduled_tokens
+
+
+# @spec PSTATE-ADMIT-033 PSTATE-TURN-020
+def test_turn_scan_stops_at_a_single_request_behind_the_last_first_input(
+    monkeypatch,
+):
+    """Guard: passes on the base. Under the priority policy `r` and the stream
+    `s` hold both active rows; `x`, `s`'s first input, `y` and `z` wait in
+    that order. `s`'s grammar is compiling, so its first input does not run
+    and the rows stay full; `z`'s grammar has compiled since `z` was last
+    visited, so a visit would set `z` waiting. Whether the step stops at `x`
+    or passes over it and stops at `y`, `y` stays in the waiting queue and is
+    not skipped, and `z` is not visited."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    scheduler.add_request(stream_input("r", 4, resumable=False))
+    step(scheduler)
+    admission = structured_stream_input("s", 0)
+    admission.priority = 1
+    assert scheduler.admit_stream(admission) is None
+    single = stream_input("y", 4, resumable=False)
+    unvisited = _single_with_grammar("z")
+    for priority, request in enumerate(
+        (stream_input("x", 4, resumable=False), single, unvisited)
+    ):
+        request.priority = 2 * priority
+        scheduler.add_request(request)
+    unvisited.structured_output_request.grammar = _ReadyGrammar()
+    first = update("s", 4)
+    first.sampling_params = admission.sampling_params
+    scheduler.add_request(first)
+    assert admission.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"r": 1}
+    assert single in scheduler.waiting
+    assert single not in scheduler.deferred_waiting
+    assert unvisited.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+
+# @spec PSTATE-ADMIT-033
+def test_turn_single_request_waiting_for_a_row_counts_as_waiting_not_skipped(
+    monkeypatch,
+):
+    """Guard: passes on the base. Whether the step passes over `x` or stops at
+    it, `x` counts among the waiting requests and not the skipped ones. The
+    streams open with ADDs, so that no admitted stream is skipped."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    single = _first_inputs_behind_a_single_request(scheduler, "opening_add")
+
+    step(scheduler)
+
+    stats = scheduler.make_stats()
+    assert single in scheduler.waiting
+    assert single not in scheduler.deferred_waiting
+    assert stats.num_skipped_waiting_reqs == 0
+    assert stats.num_waiting_reqs == len(scheduler.waiting)
 
 
 # @spec PSTATE-ADMIT-024
@@ -1853,7 +2205,32 @@ def test_abort_after_failure_keeps_error_outcome(monkeypatch):
     assert request.status == RequestStatus.FINISHED_ERROR
 
 
+# Configuration
+
+
+# @spec PSTATE-DECL-037
+@pytest.mark.parametrize("mode", ["input_driven", "turn"])
+def test_nonzero_watermark_is_refused_for_a_state_model(monkeypatch, mode):
+    """A state model never preempts, and its cache holds every active request
+    at its largest, so the watermark only delays a request that fits."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    with pytest.raises(
+        ValueError,
+        match=r"--watermark \(SchedulerConfig\.watermark\) "
+        "is not supported for this model",
+    ):
+        make_scheduler(monkeypatch, facts=facts, watermark=0.01)
+
+
 # Ordinary models
+
+
+# @spec PSTATE-DECL-037
+def test_nonzero_watermark_is_accepted_for_an_ordinary_model():
+    """Guard: passes on the base."""
+    scheduler = create_scheduler(watermark=0.01)
+
+    assert scheduler.scheduler_config.watermark == 0.01
 
 
 # @spec PSTATE-DECL-013

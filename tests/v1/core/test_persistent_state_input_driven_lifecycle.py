@@ -17,15 +17,21 @@ from vllm.multimodal.inputs import PlaceholderRange
 from vllm.outputs import RequestError
 from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus, StreamEnd
 
 from .test_persistent_state_scheduler import (
+    CACHED_EMBEDS,
+    CACHED_IMAGE,
+    ENCODER_CACHE,
     EOS,
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
+    LARGE,
+    LLAVA,
     MAX_MODEL_LEN,
     MODEL_FAILURE_MESSAGE,
     REPEATS,
+    REUSED_EMBEDS,
     ROW_BOUND,
     STOP_TOKEN,
     admission_request,
@@ -33,18 +39,21 @@ from .test_persistent_state_scheduler import (
     encoder_decoder,
     fail_allocation,
     free_blocks,
+    image_scheduler,
     make_scheduler,
     new_request_data,
     num_rows,
     open_input_driven,
     over_the_encoder_compute_budget,
     reports,
+    reusing_cached_image,
     rows_runner_output,
     rows_step,
     state_pages,
     stream_input,
     terminal_output,
     update,
+    with_images,
 )
 from .utils import create_requests
 
@@ -321,6 +330,70 @@ def test_input_whose_features_exceed_the_encoder_compute_budget_ends_the_stream(
     assert ending.finish_reason == FinishReason.ERROR
     assert ending.error.code == "validation_error"
     assert request.is_finished()
+
+
+def repeating_image(req_id: str, first: int, second: int, **kwargs) -> Request:
+    """`with_images` of a llava model whose features, back to back from offset
+    1, are `image-a` with 300 embeddings and then `image-b` twice, with `first`
+    and then `second` embeddings, in a prompt of 805 tokens."""
+    request = with_images(
+        req_id,
+        300 + first + second + 5,
+        ("image-a", 1, 300),
+        ("image-b", 301, first),
+        ("image-b-again", 301 + first, second),
+        **kwargs,
+    )
+    # `create_requests` refuses one identifier with two lengths.
+    request.mm_features[2].identifier = "image-b"
+    return request
+
+
+# @spec PSTATE-END-001 PSTATE-INPUT-028
+@pytest.mark.parametrize(
+    ("counts", "token_budget"),
+    [((400, 100), None), ((100, 400), None), ((400, 100), 800)],
+    ids=["larger_first", "smaller_first", "over_the_token_budget"],
+)
+@pytest.mark.parametrize("plain", [False, True], ids=["stream", "plain_request"])
+def test_input_repeating_an_identifier_with_another_count_is_refused_at_arrival(
+    monkeypatch, plain, counts, token_budget
+):
+    """The input's `image-b` takes 400 and 100 embeddings, in either order,
+    beside `image-a`'s 300, and the encoder cache holds 600. Core refuses the
+    input at arrival, as a stream's end entry, which drops the input behind
+    it, or at a plain request's ADD, with a message that names `image-b`,
+    before it tests the budgets: counted once with its last count, the first
+    order fits them, but a step selects the features in order and needs 700
+    embeddings before it reaches the repeat; the input's 805 tokens exceed a
+    token budget of 800."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model=LLAVA,
+        encoder_cache_size=ENCODER_CACHE,
+        max_num_scheduled_tokens=token_budget,
+        **LARGE,
+    )
+    if plain:
+        request = repeating_image("p", *counts, resumable=False)
+        scheduler.add_request(request)
+        assert request.status == RequestStatus.FINISHED_ERROR
+        assert request not in scheduler.waiting
+        [(_, error)] = scheduler.refused_requests
+    else:
+        request = open_input_driven(
+            scheduler, "s", 4, repeating_image("s", *counts, continuation=True)
+        )
+        scheduler.add_request(update("s", 4))
+        assert [type(entry) for entry in request.streaming_queue] == [StreamEnd]
+        end = request.streaming_queue[0]
+        assert end.status == RequestStatus.FINISHED_ERROR
+        error = end.error
+
+    assert error is not None
+    assert error.code == "validation_error"
+    assert "image-b" in error.message
 
 
 # @spec PSTATE-END-001 PSTATE-END-006
@@ -819,6 +892,195 @@ def test_allocation_failure_drops_the_row_its_ending_update_collects(
     assert ending.error.code == "kv_allocation_failed"
     for later in (second, third):
         assert not outputs_for(collect(scheduler, later, {}), "s")
+
+
+def _rejected_after(scheduler, req_id: str, *inputs: int, plain: bool = False):
+    """Open `req_id` with `inputs` and then an input whose image reuses the
+    cached image's identifier with another embedding count, or add it as a
+    plain request with that one input.
+
+    Returns:
+        The request the scheduler holds.
+
+    """
+    if plain:
+        request = reusing_cached_image(req_id, resumable=False)
+        scheduler.add_request(request)
+        return request
+    rejected = reusing_cached_image(req_id, continuation=True)
+    return open_input_driven(scheduler, req_id, *inputs, rejected)
+
+
+def _assert_rejection(ending) -> None:
+    """`ending` is the finished output with no tokens of a rejected input."""
+    assert ending.new_token_ids == []
+    assert ending.finish_reason == FinishReason.ERROR
+    assert ending.error is not None
+    assert ending.error.code == "validation_error"
+    assert not ending.error.retryable
+
+
+# @spec PSTATE-END-014 PSTATE-ADMIT-014 PSTATE-INPUT-011 PSTATE-INPUT-015
+def test_rejection_ends_the_stream_in_the_update_that_collects_its_last_row(
+    monkeypatch,
+):
+    """A batch queue of three steps: `a` has rows in steps N-2 and N-1, and the
+    walk of step N rejects its next input, behind which another input waits.
+    The update of N-2 publishes that row's report alone; the walk of N+1 runs
+    `b`'s input and no input of `a`; the update of N-1 publishes its report
+    and then the rejection."""
+    scheduler = image_scheduler(monkeypatch, async_scheduling=True)
+    request = _rejected_after(scheduler, "a", 4, 5)
+    scheduler.add_request(update("a", 4))
+    first, second = schedule_two_rows(scheduler, "a")
+    assert "a" not in scheduler.schedule().num_scheduled_tokens
+
+    first_outputs = collect(scheduler, first, {"a": []})
+
+    assert [
+        (o.new_token_ids, o.finish_reason, o.terminal)
+        for o in outputs_for(first_outputs, "a")
+    ] == [([], INPUT_COMPLETE, False)]
+    assert not request.is_finished()
+    open_input_driven(scheduler, "b", 4)
+    assert scheduler.schedule().num_scheduled_tokens == {"b": 4}
+    second_outputs = collect(scheduler, second, {"a": [12]})
+    report, ending = outputs_for(second_outputs, "a")
+    assert (report.new_token_ids, report.finish_reason) == ([12], INPUT_COMPLETE)
+    assert ending.terminal
+    _assert_rejection(ending)
+    assert request.status == RequestStatus.FINISHED_ERROR
+
+
+# @spec PSTATE-END-014
+def test_rejection_names_the_identifier_and_the_count_the_input_gives_it(
+    monkeypatch, caplog_vllm
+):
+    """Under async scheduling a row of `a` is in flight when the walk rejects
+    its next input: the update that collects the row publishes its report and
+    then the rejection, whose message names the input's count and not the
+    cached entry's. A warning logs both counts."""
+    scheduler = image_scheduler(monkeypatch, async_scheduling=True)
+    request = _rejected_after(scheduler, "a", 4)
+    first = scheduler.schedule()
+    assert "a" not in scheduler.schedule().num_scheduled_tokens
+
+    outputs = collect(scheduler, first, {"a": [11]})
+
+    report, ending = outputs_for(outputs, "a")
+    assert report.new_token_ids == [11]
+    assert ending.terminal
+    _assert_rejection(ending)
+    assert CACHED_IMAGE in ending.error.message
+    assert str(REUSED_EMBEDS) in ending.error.message
+    assert str(CACHED_EMBEDS) not in ending.error.message
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert any(
+        r.levelno == logging.WARNING
+        and CACHED_IMAGE in r.getMessage()
+        and str(CACHED_EMBEDS) in r.getMessage()
+        and str(REUSED_EMBEDS) in r.getMessage()
+        for r in caplog_vllm.records
+    )
+
+
+# @spec PSTATE-END-014 PSTATE-REPORT-012
+@pytest.mark.parametrize("plain", [False, True], ids=["stream", "plain_request"])
+def test_rejection_without_a_row_in_flight_ends_the_request_in_the_next_update(
+    monkeypatch, plain
+):
+    scheduler = image_scheduler(monkeypatch)
+    request = _rejected_after(scheduler, "a", plain=plain)
+
+    output, outputs = rows_step(scheduler)
+
+    assert "a" not in output.num_scheduled_tokens
+    [ending] = outputs_for(outputs, "a")
+    _assert_rejection(ending)
+    assert ending.terminal is not plain
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert num_rows(scheduler) == 0
+
+
+# @spec PSTATE-END-014 PSTATE-ADMIT-014
+def test_stream_reopened_under_a_rejected_id_survives_the_next_update(
+    monkeypatch,
+):
+    """The walk rejects `a`'s input, and `a` is aborted and reopened before the
+    next update, as a call that leaves the batch queue short of full allows.
+    The rejection ended with the aborted stream, and the reopened one runs."""
+    scheduler = image_scheduler(monkeypatch)
+    _rejected_after(scheduler, "a")
+    output = scheduler.schedule()
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    reopened = open_input_driven(scheduler, "a", 4)
+
+    outputs = collect(scheduler, output, {})
+
+    assert not outputs_for(outputs, "a")
+    assert not reopened.is_finished()
+    assert rows_step(scheduler)[0].num_scheduled_tokens == {"a": 4}
+
+
+# @spec PSTATE-END-014 PSTATE-END-005
+def test_input_and_close_after_a_rejection_publish_nothing(monkeypatch):
+    """Guard: passes on the base. The next update publishes the rejection's
+    end alone, and no later step publishes anything for `a`."""
+    scheduler = image_scheduler(monkeypatch)
+    _rejected_after(scheduler, "a")
+    output = scheduler.schedule()
+    scheduler.add_request(update("a", 4))
+    scheduler.add_request(close("a"))
+
+    outputs = collect(scheduler, output, {})
+
+    [ending] = outputs_for(outputs, "a")
+    assert (ending.terminal, ending.finish_reason) == (True, FinishReason.ERROR)
+    assert not outputs_for(rows_step(scheduler)[1], "a")
+
+
+# @spec PSTATE-END-014 PSTATE-ADMIT-014 PSTATE-FAIL-014 PSTATE-FAIL-015
+@pytest.mark.parametrize(
+    ("row", "flags", "expected"),
+    [
+        ([11, EOS], {}, (FinishReason.STOP, None)),
+        ([11], {"failed": {"a"}}, (FinishReason.ERROR, "model_failure")),
+        ([11], {"overflow": {"a"}}, (FinishReason.ERROR, "row_bound_exceeded")),
+    ],
+    ids=["stop", "failed", "row_bound_exceeded"],
+)
+def test_end_of_the_row_in_flight_stands_over_a_rejection(
+    monkeypatch, row, flags, expected
+):
+    """Guard: passes on the base. A row of `a` is in flight when the walk
+    rejects its next input; the row's stop, failure or overflow ends `a`, with
+    one terminal output, and the update of the next step publishes nothing for
+    `a`."""
+    scheduler = image_scheduler(monkeypatch, async_scheduling=True)
+    _rejected_after(scheduler, "a", 4)
+    first = scheduler.schedule()
+    second = scheduler.schedule()
+
+    outputs = collect(scheduler, first, {"a": row}, **flags)
+
+    ending = terminal_output(outputs, "a")
+    error_code = None if ending.error is None else ending.error.code
+    assert (ending.finish_reason, error_code) == expected
+    assert not outputs_for(collect(scheduler, second, {}), "a")
+
+
+# @spec PSTATE-END-014 PSTATE-ADMIT-014
+def test_abort_before_the_update_stands_over_a_rejection(monkeypatch):
+    """Guard: passes on the base."""
+    scheduler = image_scheduler(monkeypatch)
+    request = _rejected_after(scheduler, "a")
+    output = scheduler.schedule()
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+
+    outputs = collect(scheduler, output, {})
+
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert not outputs_for(outputs, "a")
 
 
 # Page reuse

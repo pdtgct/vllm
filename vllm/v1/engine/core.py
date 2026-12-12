@@ -651,7 +651,9 @@ class EngineCore:
         # Refuse before preprocessing, which starts compiling any grammar.
         if self._refused_stream_parameter(request) is not None:
             return "validation_error"
-        if (reason := self.scheduler.stream_admission_refusal()) is not None:
+        if (
+            reason := self.scheduler.stream_admission_refusal(request=request)
+        ) is not None:
             return reason
         if request.prompt_token_ids is None:
             # A utility call carries no packed prompt; the first input brings one.

@@ -3350,7 +3350,7 @@ class VllmConfig:
             # allocation.
             (
                 "--watermark (SchedulerConfig.watermark)",
-                input_driven and self.scheduler_config.watermark > 0,
+                self.scheduler_config.watermark > 0,
             ),
         )
         for option, requested in unsupported:

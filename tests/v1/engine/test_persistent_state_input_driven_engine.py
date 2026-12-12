@@ -26,15 +26,19 @@ import torch
 import vllm.v1.worker.gpu.sample.logits_processor.loader as logits_loader
 from tests.utils import create_new_process_for_each_test
 from tests.v1.core.test_persistent_state_scheduler import (
+    CACHED_IMAGE,
     INPUT_COMPLETE,
     INPUT_DRIVEN_FACTS,
     MAX_MODEL_LEN,
     REPEATS,
     STATE_FACTS,
     TOKEN,
+    image_scheduler,
     make_scheduler,
+    reusing_cached_image,
     rows_runner_output,
     rows_step,
+    stream_input,
     terminal_output,
 )
 from tests.v1.engine.test_persistent_state_engine import (
@@ -1183,6 +1187,31 @@ def test_failed_call_drops_the_parent_of_a_request_with_n_above_one(monkeypatch)
     assert not output_processor.parent_requests
     assert not output_processor.external_req_ids
     assert _generates(llm)
+
+
+# @spec PSTATE-ADMIT-032 PSTATE-END-014
+def test_step_raises_the_rejection_of_a_plain_request_after_the_step_outputs(
+    monkeypatch,
+):
+    """Core's walk rejects the plain request `rejected` in the step that runs
+    `running` to its end. `LLMEngine.step` processes the step's outputs, so
+    that `running` finishes, and then raises the rejection."""
+    llm = _llm_over_process_client(monkeypatch)
+    engine = llm.llm_engine
+    running_id, rejected_id = [
+        engine.add_request(req_id, _core_request(req_id, [1, 2]), _params())
+        for req_id in ("running", "rejected")
+    ]
+    scheduler = image_scheduler(monkeypatch)
+    scheduler.add_request(stream_input(running_id, 4, resumable=False))
+    scheduler.add_request(reusing_cached_image(rejected_id, resumable=False))
+    _, outputs = rows_step(scheduler, {running_id: [TOKEN]})
+    engine.engine_core.published.append(outputs[0])
+
+    with pytest.raises(VLLMValidationError, match=CACHED_IMAGE):
+        engine.step()
+
+    assert running_id not in engine.output_processor.request_states
 
 
 # @spec PSTATE-DECL-026 PSTATE-ADMIT-031
