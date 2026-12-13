@@ -25,6 +25,11 @@ class SamplerOutput:
     # @spec PSTATE-FAIL-009: [num_reqs] bool, set by the sampler of an
     # input-driven model for each row whose model state failed.
     failed: torch.Tensor | None = None
+    # float32 [num_reqs, sampled_token_ids.shape[1], len(token_value_names)],
+    # aligned with sampled_token_ids and, like it, left unmodified until the
+    # step's output copy completes. Set by the custom sampler of a model that
+    # declares token_value_names.
+    token_values: torch.Tensor | None = None
 
 
 @triton.jit

@@ -208,3 +208,29 @@ def test_host_reported_row_with_an_invalid_count_is_row_bound_exceeded_only():
 
     assert output.failed_req_ids == {"b"}
     assert output.row_bound_exceeded_req_ids == {"a", "c"}
+
+
+def test_token_values_copied_after_runner_stream():
+    """`token_values` written late on the runner stream reach the host whole:
+    their copy waits for the runner stream, as `sampled_token_ids`' does."""
+    main_stream = torch.cuda.current_stream()
+    sampled = torch.tensor([[5, 6], [7, 0]], dtype=torch.int64, device="cuda")
+    num_sampled = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    expected = torch.arange(8, dtype=torch.float32, device="cuda").reshape(2, 2, 2)
+    token_values = torch.zeros_like(expected)
+    torch.cuda._sleep(200_000_000)
+    token_values.copy_(expected)
+    out = AsyncOutput(
+        ModelRunnerOutput(req_ids=["a", "b"]),
+        _sampler_output(sampled, num_sampled, token_values=token_values),
+        num_sampled,
+        main_stream=main_stream,
+        copy_stream=torch.cuda.Stream(),
+        check_ep_fault=False,
+        pending_aux_output=None,
+    )
+
+    result = out.get_output()
+    assert result.sampled_token_ids == [[5, 6], [7]]
+    assert result.token_values is not None
+    assert result.token_values.tolist() == expected.cpu().tolist()

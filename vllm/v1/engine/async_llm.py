@@ -243,6 +243,7 @@ class AsyncLLM(EngineClient):
             admission_stats=self.admission_stats,
             persistent_state=self.persistent_state,
             persistent_state_stream_mode=self.persistent_state_stream_mode,
+            num_token_values=len(self.model_config.token_value_names),
         )
 
         # EngineCore (starts the engine in background process).

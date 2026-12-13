@@ -15,6 +15,7 @@ helpers below serve the input-driven stream tests in the sibling
 import logging
 import math
 
+import numpy as np
 import pytest
 import torch
 
@@ -2124,6 +2125,69 @@ def test_reported_failure_finishes_only_its_request_before_its_tokens_and_stop(
     assert emitted["failed"].finish_reason == FinishReason.ERROR
     assert emitted["failed"].new_token_ids == []
     assert emitted["healthy"].new_token_ids == [TOKEN]
+
+
+# @spec PSTATE-FAIL-002 PSTATE-FAIL-013 PSTATE-REPORT-006
+@pytest.mark.parametrize(
+    ("stream_mode", "end"),
+    [
+        ("turn", "failed"),
+        ("turn", "aborted"),
+        ("input_driven", "failed"),
+        ("input_driven", "overflow"),
+        ("input_driven", "aborted"),
+    ],
+)
+def test_ended_row_delivers_no_token_values(monkeypatch, stream_mode, end):
+    """The `token_values` rows of a row that failed, overflowed the row bound
+    or was aborted in flight are discarded with its tokens; every output
+    carries exactly the rows of its own tokens."""
+    input_driven = stream_mode == "input_driven"
+    scheduler = make_scheduler(
+        monkeypatch, facts=INPUT_DRIVEN_FACTS if input_driven else None
+    )
+    scheduler.num_token_values = 2
+    for req_id in ("ended", "healthy"):
+        if input_driven:
+            open_input_driven(scheduler, req_id, 4)
+        else:
+            scheduler.add_request(stream_input(req_id, 4))
+
+    output = scheduler.schedule()
+    req_ids = list(output.num_scheduled_tokens)
+    # An input-driven row may carry several tokens; a turn step samples one.
+    width = 2 if input_driven else 1
+    sampled = {"ended": [EOS, TOKEN][:width], "healthy": [TOKEN, TOKEN][:width]}
+    # Row i, position j: (token, 10 * i + j), unique per row and position.
+    token_values = np.array(
+        [
+            [[t, 10 * i + j] for j, t in enumerate(sampled[r])]
+            for i, r in enumerate(req_ids)
+        ],
+        dtype=np.float32,
+    )
+    if end == "aborted":
+        scheduler.finish_requests("ended", RequestStatus.FINISHED_ABORTED)
+    outputs = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[sampled[r] for r in req_ids],
+            failed_req_ids={"ended"} if end == "failed" else None,
+            row_bound_exceeded_req_ids={"ended"} if end == "overflow" else None,
+            token_values=token_values,
+        ),
+    )
+
+    emitted = [o for client in outputs.values() for o in client.outputs]
+    with_rows = [o for o in emitted if o.new_token_values is not None]
+    assert [o.request_id for o in with_rows] == ["healthy"]
+    (healthy,) = with_rows
+    row = req_ids.index("healthy")
+    np.testing.assert_array_equal(
+        healthy.new_token_values, token_values[row, : len(healthy.new_token_ids)]
+    )
+    assert all(not o.new_token_ids for o in emitted if o.request_id == "ended")
 
 
 MODEL_FAILURE_MESSAGE = "The model could not advance the request's state"

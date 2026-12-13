@@ -160,6 +160,14 @@ pub struct EngineCoreOutput {
     /// engine has a `watermark_config`.
     #[serde(default)]
     pub watermarking: Option<bool>,
+    /// The finish ends a persistent-state stream rather than a turn; set by
+    /// the engine core.
+    #[serde(default)]
+    pub terminal: bool,
+    /// Per-token model values `[len(new_token_ids), k]` (float32), set on
+    /// outputs with new tokens when the model declares `k` value names.
+    #[serde(default)]
+    pub new_token_values: Option<Box<WireNdArray>>,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
@@ -246,6 +254,9 @@ impl EngineCoreOutput {
         if let Some(value) = &mut self.routed_experts {
             value.extract_aux_frame(aux_frames, threshold);
         }
+        if let Some(value) = &mut self.new_token_values {
+            value.extract_aux_frame(aux_frames, threshold);
+        }
     }
 
     /// Resolve all wire-format fields in-place by looking up aux frames and
@@ -269,6 +280,11 @@ impl EngineCoreOutput {
             value
                 .resolve_aux_frame(frames)
                 .map_err(|message| ext_value_decode!("routed_experts: {message}"))?;
+        }
+        if let Some(value) = self.new_token_values.as_mut() {
+            value
+                .resolve_aux_frame(frames)
+                .map_err(|message| ext_value_decode!("new_token_values: {message}"))?;
         }
         Ok(())
     }
@@ -599,6 +615,39 @@ mod tests {
         assert_eq!(decoded.as_request_batch().unwrap().outputs, vec![output; 2]);
     }
 
+    /// A payload from a writer that ends at `terminal` or at `watermarking`
+    /// decodes with the missing trailing fields at their defaults.
+    #[test]
+    fn engine_core_outputs_decode_payloads_without_trailing_fields() {
+        let output = EngineCoreOutput {
+            request_id: "req-1".into(),
+            new_token_ids: vec![42],
+            watermarking: Some(true),
+            terminal: true,
+            ..Default::default()
+        };
+        let fields = crate::protocol::decode_value(&encode_msgpack(&output).unwrap())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        for (num_dropped, terminal) in [(1, true), (2, false)] {
+            let wire = (
+                0,
+                vec![OpaqueValue::Array(
+                    fields[..fields.len() - num_dropped].to_vec(),
+                )],
+            );
+            let frames = [Bytes::from(encode_msgpack(&wire).unwrap())];
+            let decoded = EngineCoreOutputs::from_frames(&frames).unwrap();
+            let decoded = &decoded.as_request_batch().unwrap().outputs[0];
+            assert_eq!(decoded.new_token_ids, vec![42]);
+            assert_eq!(decoded.watermarking, Some(true));
+            assert_eq!(decoded.terminal, terminal);
+            assert!(decoded.new_token_values.is_none());
+        }
+    }
+
     #[test]
     fn engine_core_output_requires_valid_known_fields() {
         for fields in [
@@ -686,6 +735,8 @@ mod tests {
                             prompt_token_id_logprobs: None,
                             error: None,
                             watermarking: None,
+                            terminal: false,
+                            new_token_values: None,
                         },
                     ],
                     scheduler_stats: None,

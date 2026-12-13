@@ -3628,6 +3628,13 @@ class VllmConfig:
                     "sampling skips"
                 )
 
+        if self.model_config is not None and self.model_config.token_value_names:
+            # gather_sampler_output() drops SamplerOutput.token_values.
+            blockers.append(
+                "the model declares token_value_names and the batch-sharded "
+                "gather does not forward token values"
+            )
+
         if blockers:
             raise ValueError(
                 "Batch-sharded sampling was explicitly enabled via "

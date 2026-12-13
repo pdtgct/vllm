@@ -141,6 +141,8 @@ class EngineCoreOutput(
     prompt_token_id_logprobs: object | None = None
     error: RequestError | None = None
     watermarking: bool | None = None
+    terminal: bool = False
+    new_token_values: object | None = None
 
 
 class ExtendedEngineCoreOutput(EngineCoreOutput):
@@ -299,10 +301,18 @@ outputs = EngineCoreOutputs(
             finish_reason=FinishReason.ERROR,
             error=RequestError("engine_paused", "Generation is paused.", True),
             watermarking=True,
+            terminal=True,
             routed_experts=[
                 np.arange(4, dtype=np.uint8).reshape(2, 1, 2).dtype.str,
                 [2, 1, 2],
                 msgspec.msgpack.Ext(3, np.arange(4, dtype=np.uint8).tobytes()),
+            ],
+            new_token_values=[
+                "<f4",
+                [2, 2],
+                msgspec.msgpack.Ext(
+                    3, np.array([[0.5, 3.0], [0.25, 7.0]], dtype="<f4").tobytes()
+                ),
             ],
         )
     ],
