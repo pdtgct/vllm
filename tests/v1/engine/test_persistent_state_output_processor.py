@@ -11,6 +11,7 @@ delivers them before the stream's end.
 
 import asyncio
 
+import numpy as np
 import pytest
 
 from vllm.exceptions import VLLMValidationError
@@ -220,6 +221,77 @@ def test_update_replaces_the_prompt_text_and_ids(stream_mode):
     assert state.prompt == "de"
     assert state.prompt_token_ids == [7, 8]
     assert state.prompt_len == 2
+
+
+def _value_rows(token_ids: list[int]) -> np.ndarray:
+    """The `token_values` rows a sampler wrote for `token_ids`: the token
+    itself, then its double."""
+    return np.array([[t, 2 * t] for t in token_ids], dtype=np.float32).reshape(-1, 2)
+
+
+@pytest.mark.parametrize("stream_mode", STREAM_MODES)
+@pytest.mark.parametrize(
+    "output_kind", [RequestOutputKind.DELTA, RequestOutputKind.CUMULATIVE]
+)
+def test_token_values_align_with_each_input_and_restart_with_the_next(
+    stream_mode, output_kind
+):
+    """Every output of an input carries one `token_values` row per token, and
+    the next input starts with no row of the previous one."""
+    processor = OutputProcessor(
+        None,
+        collect_stats=False,
+        persistent_state=True,
+        num_token_values=2,
+        **_mode(stream_mode),
+    )
+    queue = StreamingInputOutputCollector(output_kind, "s", **_mode(stream_mode))
+    request = _input("s", [1, 2, 3])
+    request.sampling_params.output_kind = output_kind
+    processor.add_request(request, None, queue=queue)
+    _queue_input(processor, [7, 8])
+    _queue_input(processor, [9])
+    end = (
+        FinishReason.INPUT_COMPLETE
+        if stream_mode == "input_driven"
+        else FinishReason.STOP
+    )
+
+    completions = []
+    for token_ids, finish_reason in [
+        ([10, 11], None),
+        ([12], end),
+        ([20], None),
+        ([21], end),
+        # A third input whose report carries no token.
+        ([], end),
+    ]:
+        processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    "s",
+                    list(token_ids),
+                    finish_reason=finish_reason,
+                    new_token_values=_value_rows(token_ids) if token_ids else None,
+                )
+            ]
+        )
+        completions.append(_first(queue.get_nowait()))
+
+    expected = {
+        RequestOutputKind.DELTA: [[10, 11], [12], [20], [21], []],
+        RequestOutputKind.CUMULATIVE: [[10, 11], [10, 11, 12], [20], [20, 21], []],
+    }[output_kind]
+    assert [list(c.token_ids) for c in completions] == expected
+    for completion in completions:
+        assert completion.token_values is not None
+        assert completion.token_values.shape == (len(completion.token_ids), 2)
+        np.testing.assert_array_equal(
+            completion.token_values, _value_rows(list(completion.token_ids))
+        )
+    # Only the leading empty [0, k] array remains once the last input ends.
+    state = processor.request_states["s"]
+    assert [c.shape for c in state.token_value_chunks] == [(0, 2)]
 
 
 _TURN_TEXT = (
