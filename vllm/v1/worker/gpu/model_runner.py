@@ -1330,6 +1330,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.adaptive_verification.set_initial_cost_curves(timings)
 
     def _remove_request(self, req_id: str) -> bool:
+        # @spec PSTATE-INPUT-023: a request the runner does not hold, such as a
+        # new one or one already removed, gets no `ModelState.remove_request`
+        # call, so the model state sees one remove for each add.
+        if req_id not in self.req_states.req_id_to_index:
+            return False
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
         self.model_state.remove_request(req_id)

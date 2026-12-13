@@ -924,6 +924,52 @@ def test_delivery_applies_the_staged_writes_once_after_update_requests(
     assert events == ["update_requests", "req_states.apply_staged_writes"]
 
 
+# @spec PSTATE-INPUT-018 PSTATE-INPUT-023
+@requires_cuda
+def test_model_state_is_removed_only_for_a_request_the_runner_holds(
+    gpu_model_runner_for_requests, monkeypatch
+):
+    """A new request reaches `ModelState.add_request` with no
+    `ModelState.remove_request` call before it. A request the runner holds and
+    receives again as new request data has its model state removed before the
+    add, and its finish removes it once more. A finish of a request the runner
+    does not hold, one never scheduled or one preempted earlier, makes no
+    call."""
+    runner = gpu_model_runner_for_requests
+    state = runner.model_state
+    events: list[tuple[str, str]] = []
+    add_request, remove_request = state.add_request, state.remove_request
+
+    def record_add(req_index, new_req_data):
+        events.append(("add", new_req_data.req_id))
+        add_request(req_index, new_req_data)
+
+    def record_remove(req_id):
+        events.append(("remove", req_id))
+        remove_request(req_id)
+
+    monkeypatch.setattr(state, "add_request", record_add)
+    monkeypatch.setattr(state, "remove_request", record_remove)
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData("s", [1], [], None, None, ([0],), 0, None, prefill_token_ids=[1])
+    ]
+
+    runner.add_requests(output)
+    first = list(events)
+    runner.add_requests(output)
+    # "s" is preempted, then finishes in a later step without running again.
+    output.preempted_req_ids = {"s"}
+    output.finished_req_ids = {"never-scheduled"}
+    runner.finish_requests(output)
+    output.preempted_req_ids = set()
+    output.finished_req_ids = {"s"}
+    runner.finish_requests(output)
+
+    assert first == [("add", "s")]
+    assert events == [("add", "s"), ("remove", "s"), ("add", "s"), ("remove", "s")]
+
+
 # Startup and resume preparation
 
 
