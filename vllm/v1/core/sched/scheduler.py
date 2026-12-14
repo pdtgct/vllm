@@ -385,6 +385,12 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         self.encoder_cache_manager = manager_cls_obj.create_manager(
             cache_size=encoder_cache_size, vllm_config=vllm_config
         )
+        if self.input_driven and not self.is_encoder_decoder:
+            # @spec PSTATE-HIST-012: a stream's released entries leave the cache
+            # at once, so a later input can repeat an identifier at another
+            # count. The scheduler never preempts (PSTATE-PRES-001), so every
+            # entry allocated in a step is encoded in it.
+            self.encoder_cache_manager.reports_count_changes = True
         # Without chunked prefill, all of a prompt's multimodal items are
         # encoded in the step that prefills it, so must fit the cache together.
         # Reported to frontends, which reject requests exceeding it.
@@ -3531,7 +3537,10 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 self._free_encoder_input(request, input_id)
 
     def _free_encoder_input(self, request: Request, input_id: int) -> None:
-        self.encoder_cache_manager.free_encoder_input(request, input_id)
+        if self._evicts_released_entries(request):
+            self.encoder_cache_manager.free_encoder_input(request, input_id, evict=True)
+        else:
+            self.encoder_cache_manager.free_encoder_input(request, input_id)
         if self.ec_connector is not None:
             self.ec_connector.update_state_after_free(request, input_id)
 
@@ -3836,7 +3845,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             connector_delay_free_blocks |= ec_delay_free
 
         if not self._encoder_inputs_freed_at_schedule():
-            self.encoder_cache_manager.free(request)
+            self._release_encoder_cache(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self.deferred_inputs.pop(request, None)
         request_id = request.request_id

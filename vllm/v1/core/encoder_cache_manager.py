@@ -65,6 +65,18 @@ class EncoderCacheManager:
             make space when needed.
         freed: List of mm_hash strings that were actually evicted since the
             last call to get_freed_mm_hashes(). This list is cleared on return.
+        freed_num_embeds: The number of encoder embeddings of each eviction
+            in `freed`, position by position, so that a caller that undoes an
+            eviction can restore the entry. Cleared with `freed`.
+        evicted_num_embeds: mm_hash => number of encoder embeddings of the
+            entry's first eviction since the last call to
+            get_freed_mm_hashes(), the count of the worker's tensor. Cleared
+            with `freed`.
+        reports_count_changes: Whether get_freed_mm_hashes() reports an
+            evicted entry that was allocated again with another number of
+            embeddings. Set by a scheduler that never preempts: a preemption
+            can cancel the step's encode of such an entry, and the worker
+            would then miss the tensor.
 
     """
 
@@ -92,6 +104,9 @@ class EncoderCacheManager:
         # mm_hash of mm_data => num_encoder_embeds of the mm_data
         self.freeable: OrderedDict[str, int] = OrderedDict()
         self.freed: list[str] = []
+        self.freed_num_embeds: list[int] = []
+        self.evicted_num_embeds: dict[str, int] = {}
+        self.reports_count_changes = False
 
     def reset(self) -> None:
         """Reset the encoder cache to its initial state.
@@ -105,6 +120,8 @@ class EncoderCacheManager:
         self.request_hash_refs.clear()
         self.freeable.clear()
         self.freed.clear()
+        self.freed_num_embeds.clear()
+        self.evicted_num_embeds.clear()
         self.num_free_slots = self.cache_size
         self.num_freeable_slots = self.cache_size
 
@@ -205,6 +222,8 @@ class EncoderCacheManager:
             del self.cached[mm_hash]
             del self.num_embeds_by_hash[mm_hash]
             self.freed.append(mm_hash)
+            self.freed_num_embeds.append(num_free_embeds)
+            self.evicted_num_embeds.setdefault(mm_hash, num_free_embeds)
             self.num_free_slots += num_free_embeds
         return True
 
@@ -256,15 +275,19 @@ class EncoderCacheManager:
         """Get all cached multimodal input IDs for a request."""
         return self.request_cached_ids.get(request.request_id, set())
 
-    def free_encoder_input(self, request: Request, input_id: int) -> None:
+    def free_encoder_input(
+        self, request: Request, input_id: int, *, evict: bool = False
+    ) -> None:
         """Free the request's reference to the encoder input (`mm_data`).
 
         When the reference set for the corresponding `mm_hash` becomes empty,
-        the entry is appended to `freeable` and `num_freeable_slots` is
-        increased by the number of encoder embeddings for that input.
+        `num_freeable_slots` is increased by the number of encoder embeddings
+        for that input, and the entry is appended to `freeable`, unless
+        `evict` is set.
 
         The entry is NOT physically freed until capacity is needed (e.g., by
-        `can_allocate`).
+        `can_allocate`), unless `evict` is set: then the entry is evicted at
+        once, as `can_allocate` evicts it, and its slots become free.
         """
         req_id = request.request_id
         mm_hash = request.mm_features[input_id].identifier
@@ -294,20 +317,34 @@ class EncoderCacheManager:
         self.cached[mm_hash].discard(req_id)
         if not self.cached[mm_hash]:
             num_encoder_embeds = self.num_embeds_by_hash[mm_hash]
-            self.freeable[mm_hash] = num_encoder_embeds
             self.num_freeable_slots += num_encoder_embeds
+            if evict:
+                del self.cached[mm_hash]
+                del self.num_embeds_by_hash[mm_hash]
+                self.freed.append(mm_hash)
+                self.freed_num_embeds.append(num_encoder_embeds)
+                self.evicted_num_embeds.setdefault(mm_hash, num_encoder_embeds)
+                self.num_free_slots += num_encoder_embeds
+            else:
+                self.freeable[mm_hash] = num_encoder_embeds
 
-    def free(self, request: Request) -> None:
+    def free(self, request: Request, *, evict: bool = False) -> None:
         """Free all encoder input cache reference held by *request*.
 
         For each cached input ID, `free_encoder_input` is invoked.
         The data stays in memory until eviction is triggered by a future
-        attempt allocation called by 'can_allocate'.
+        attempt allocation called by 'can_allocate', or at once if `evict`
+        is set.
 
         Typically called when a request is finished, cancelled, or aborted.
         """
         for input_id in list(self.get_cached_input_ids(request)):
-            self.free_encoder_input(request, input_id)
+            # Pass `evict` only when set, so that a subclass whose
+            # free_encoder_input lacks the keyword keeps working.
+            if evict:
+                self.free_encoder_input(request, input_id, evict=True)
+            else:
+                self.free_encoder_input(request, input_id)
 
     def get_freed_mm_hashes(self) -> list[str]:
         """Get and clear the list of recently freed encoder cache entries.
@@ -320,9 +357,23 @@ class EncoderCacheManager:
 
         """
         # An entry evicted early in the scheduling pass can be allocated again
-        # later in the same pass. Keep its worker-side tensor in that case.
-        freed = [mm_hash for mm_hash in self.freed if mm_hash not in self.cached]
+        # later in the same pass. Keep its worker-side tensor in that case,
+        # unless `reports_count_changes` is set and the new allocation has
+        # another embedding count than the tensor: the step that allocated
+        # the entry encodes it, and the worker drops the old tensor first.
+        if self.reports_count_changes:
+            evicted = self.evicted_num_embeds
+            freed = [
+                mm_hash
+                for mm_hash in self.freed
+                if mm_hash not in self.cached
+                or self.num_embeds_by_hash[mm_hash] != evicted[mm_hash]
+            ]
+        else:
+            freed = [mm_hash for mm_hash in self.freed if mm_hash not in self.cached]
         self.freed = []
+        self.freed_num_embeds = []
+        self.evicted_num_embeds = {}
         return freed
 
 
@@ -428,7 +479,8 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         mm_hash = request.mm_features[input_id].identifier
         self.allocated.append(mm_hash)
 
-    def free(self, request: Request) -> None:
+    def free(self, request: Request, *, evict: bool = False) -> None:
+        # This manager retains no entry, so `evict` changes nothing.
         for input_id in range(len(request.mm_features)):
             self.free_encoder_input(request, input_id)
 
@@ -445,6 +497,8 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         self.allocated = []
         return to_free
 
-    def free_encoder_input(self, request: Request, input_id: int) -> None:
+    def free_encoder_input(
+        self, request: Request, input_id: int, *, evict: bool = False
+    ) -> None:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         self.num_free_slots += num_encoder_embeds
