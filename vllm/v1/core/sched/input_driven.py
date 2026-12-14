@@ -8,7 +8,6 @@ and feeds none of the row's tokens back. `Scheduler` mixes in
 """
 
 import itertools
-from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
@@ -418,7 +417,7 @@ class InputDrivenSchedulerMixin:
         queue.popleft()
         if request.mm_features and not self.is_encoder_decoder:
             # An encoder-decoder request released its items once scheduled.
-            self.encoder_cache_manager.free(request)
+            self._release_encoder_cache(request)
         num_replaced = request.num_tokens
         layout = TokenBuffer((request._all_token_ids[-1],))
         layout.extend(update.prompt_token_ids or ())
@@ -507,11 +506,9 @@ class InputDrivenSchedulerMixin:
         external_load_encoder_input: list[int] = []
         duplicate_encoder_inputs: list[int] = []
         new_encoder_compute_budget = step.encoder_compute_budget
-        evictable: OrderedDict[str, int] = OrderedDict()
         num_evicted = 0
         if request.has_encoder_inputs:
             if not self.is_encoder_decoder:
-                evictable = self.encoder_cache_manager.freeable.copy()
                 num_evicted = len(self.encoder_cache_manager.freed)
             (
                 encoder_inputs_to_schedule,
@@ -527,7 +524,7 @@ class InputDrivenSchedulerMixin:
                 step.encoder_compute_budget,
             )
             if num_encoded_tokens != num_new_tokens:
-                self._undo_encoder_selection(request, evictable, num_evicted)
+                self._undo_encoder_selection(request, num_evicted)
                 # @spec PSTATE-END-014: a rejected input neither fits nor stops
                 # the walk, and its request is no longer eligible.
                 return request.request_id in self.rejected_input_reqs
@@ -549,7 +546,7 @@ class InputDrivenSchedulerMixin:
             # shortage that a later step relieves, so the request is neither
             # deferred nor preempted; the next update ends it.
             if request.has_encoder_inputs:
-                self._undo_encoder_selection(request, evictable, num_evicted)
+                self._undo_encoder_selection(request, num_evicted)
             logger.error(
                 "Request %s: the KV cache could not allocate the slots of an "
                 "input that fits the step; ending the request.",
@@ -604,17 +601,13 @@ class InputDrivenSchedulerMixin:
             )
         return True
 
-    def _undo_encoder_selection(
-        self, request: Request, evictable: OrderedDict[str, int], num_evicted: int
-    ) -> None:
+    def _undo_encoder_selection(self, request: Request, num_evicted: int) -> None:
         """Keep nothing of an encoder selection for `request` that the step
         does not schedule: release the cache entries it referenced and restore,
         in their places, the unreferenced entries it evicted.
 
         Args:
             request: The request whose input the selection was for.
-            evictable: The encoder cache's unreferenced entries before the
-                selection.
             num_evicted: The length of the cache's evicted list before the
                 selection.
 
@@ -623,17 +616,44 @@ class InputDrivenSchedulerMixin:
             # Its selection references and evicts nothing.
             return
         manager = self.encoder_cache_manager
+        # @spec PSTATE-INPUT-007: the release evicts nothing, so the entries
+        # the selection hit return to the unreferenced entries.
         manager.free(request)
-        evicted = manager.freed[num_evicted:]
+        evicted = zip(
+            manager.freed[num_evicted:], manager.freed_num_embeds[num_evicted:]
+        )
         del manager.freed[num_evicted:]
+        del manager.freed_num_embeds[num_evicted:]
+        # A restored entry keeps its count in `evicted_num_embeds`, which is
+        # the count of the worker's tensor, until the next report clears it.
         # Eviction takes the oldest entries first, so they return to the front.
-        for mm_hash in reversed(evicted):
-            num_embeds = evictable[mm_hash]
+        for mm_hash, num_embeds in reversed(list(evicted)):
             manager.cached[mm_hash] = set()
             manager.num_embeds_by_hash[mm_hash] = num_embeds
             manager.num_free_slots -= num_embeds
             manager.freeable[mm_hash] = num_embeds
             manager.freeable.move_to_end(mm_hash, last=False)
+
+    def _evicts_released_entries(self, request: Request) -> bool:
+        """Whether core evicts at once each encoder-cache entry that
+        `request` releases and that no request references then: true for a
+        stream of an input-driven model that is not an encoder-decoder model,
+        which keeps one input's features in the encoder cache. Every other
+        request leaves such an entry for `can_allocate` to evict."""
+        # @spec PSTATE-HIST-012
+        return (
+            self.input_driven
+            and request.streaming_queue is not None
+            and not self.is_encoder_decoder
+        )
+
+    def _release_encoder_cache(self, request: Request) -> None:
+        """Release every encoder-cache reference that `request` holds, and
+        evict the released entries as `_evicts_released_entries` decides."""
+        if self._evicts_released_entries(request):
+            self.encoder_cache_manager.free(request, evict=True)
+        else:
+            self.encoder_cache_manager.free(request)
 
     def _encoder_inputs_freed_at_schedule(self) -> bool:
         """Whether the model is an input-driven encoder-decoder model. The step

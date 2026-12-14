@@ -567,3 +567,106 @@ def test_capacity_decides_whether_reuse_survives_another_request():
     tight.allocate(req_b, 0)
     tight.free_encoder_input(req_b, 0)
     assert not tight.check_and_update_cache(req_a_again, 0)
+
+
+def test_free_with_evict_returns_the_slots_at_once():
+    manager = EncoderCacheManager(cache_size=10)
+    req = MockRequest("r1", ["imgA"], [4])
+    assert manager.can_allocate(req, 0, int(1e9), 0)
+    manager.allocate(req, 0)
+
+    manager.free_encoder_input(req, 0, evict=True)
+
+    assert "imgA" not in manager.cached
+    assert "imgA" not in manager.freeable
+    assert manager.num_free_slots == 10
+    assert manager.num_freeable_slots == 10
+    assert manager.get_freed_mm_hashes() == ["imgA"]
+
+
+def test_free_with_evict_keeps_an_entry_another_request_references():
+    manager = EncoderCacheManager(cache_size=10)
+    first = MockRequest("r1", ["imgA"], [4])
+    second = MockRequest("r2", ["imgA"], [4])
+    assert manager.can_allocate(first, 0, int(1e9), 0)
+    manager.allocate(first, 0)
+    assert manager.check_and_update_cache(second, 0)
+
+    manager.free(first, evict=True)
+
+    assert manager.cached["imgA"] == {"r2"}
+    assert manager.get_freed_mm_hashes() == []
+
+
+def _evicted_at_one_embedding(evict_at_release: bool) -> EncoderCacheManager:
+    """The worker holds `imgA` at one embedding; after the step's report, the
+    manager evicts it at its release or as a victim for another item."""
+    manager = EncoderCacheManager(cache_size=4)
+    old = MockRequest("old", ["imgA"], [1])
+    assert manager.can_allocate(old, 0, int(1e9), 0)
+    manager.allocate(old, 0)
+    assert manager.get_freed_mm_hashes() == []
+    if evict_at_release:
+        manager.free(old, evict=True)
+    else:
+        manager.free(old)
+        assert manager.can_allocate(MockRequest("x", ["x"], [4]), 0, 4, 0)
+    assert manager.freed == ["imgA"]
+    return manager
+
+
+@pytest.mark.parametrize("evict_at_release", [True, False])
+@pytest.mark.parametrize("new_count", [1, 2])
+@pytest.mark.parametrize("reports_count_changes", [True, False])
+def test_evicted_identifier_allocated_again_is_reported_at_another_count(
+    reports_count_changes, new_count, evict_at_release
+):
+    """An evicted identifier that the pass allocates again is reported exactly
+    when the manager reports count changes and the count differs, so that the
+    worker drops the old tensor before it encodes the item again. Otherwise
+    the worker keeps its tensor, as before."""
+    manager = _evicted_at_one_embedding(evict_at_release)
+    manager.reports_count_changes = reports_count_changes
+    new = MockRequest("new", ["imgA"], [new_count])
+
+    assert manager.can_allocate(new, 0, int(1e9), 0)
+    manager.allocate(new, 0)
+
+    reported = "imgA" in manager.get_freed_mm_hashes()
+    assert reported == (reports_count_changes and new_count != 1)
+
+
+def test_count_change_is_judged_against_the_first_eviction():
+    """`imgA` is evicted at one embedding, allocated at two, released and
+    evicted again before the next report: the worker still holds the
+    one-embedding tensor, so the allocation at two is reported."""
+    manager = _evicted_at_one_embedding(evict_at_release=True)
+    manager.reports_count_changes = True
+    second = MockRequest("second", ["imgA"], [2])
+    assert manager.can_allocate(second, 0, int(1e9), 0)
+    manager.allocate(second, 0)
+    manager.free(second, evict=True)
+    last = MockRequest("last", ["imgA"], [2])
+
+    assert manager.can_allocate(last, 0, int(1e9), 0)
+    manager.allocate(last, 0)
+
+    assert "imgA" in manager.get_freed_mm_hashes()
+
+
+def test_free_keeps_working_for_a_subclass_without_evict():
+    """A subclass that overrides free_encoder_input with the signature that
+    predates `evict` keeps working when `free` does not evict."""
+
+    class LegacyManager(EncoderCacheManager):
+        def free_encoder_input(self, request, input_id):
+            super().free_encoder_input(request, input_id)
+
+    manager = LegacyManager(cache_size=10)
+    req = MockRequest("r1", ["imgA"], [4])
+    assert manager.can_allocate(req, 0, int(1e9), 0)
+    manager.allocate(req, 0)
+
+    manager.free(req)
+
+    assert "imgA" in manager.freeable

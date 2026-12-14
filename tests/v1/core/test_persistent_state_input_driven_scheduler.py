@@ -12,9 +12,11 @@ the idle state are in `test_persistent_state_input_driven_lifecycle.py`.
 """
 
 import gc
+import itertools
 import logging
+import random
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 
 import pytest
 
@@ -218,9 +220,9 @@ def test_promotion_rebinds_the_request_to_the_compacted_layout(monkeypatch):
     freed: list[list[str]] = []
     free = scheduler.encoder_cache_manager.free
 
-    def recording_free(freed_request):
+    def recording_free(freed_request, **kwargs):
         freed.append([f.identifier for f in freed_request.mm_features])
-        free(freed_request)
+        free(freed_request, **kwargs)
 
     monkeypatch.setattr(scheduler.encoder_cache_manager, "free", recording_free)
 
@@ -644,7 +646,8 @@ def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch
     """`s`'s first image fits the encoder cache that `q`'s leaves and its
     second does not, so the step stops at `s` and leaves `r`, which it does not
     reach, for the next step. The attempt keeps no part of the cache, which
-    holds `q`'s image alone; the next step runs `s` and then `r`."""
+    holds nothing once the step has released `q`'s image, a stream's, and
+    evicted it; the next step runs `s` and then `r`."""
     scheduler = input_driven(
         monkeypatch,
         model=LLAVA,
@@ -673,7 +676,8 @@ def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch
     assert request.num_computed_tokens == 1
     assert request.num_tokens == 1 + 310
     assert not manager.get_cached_input_ids(request)
-    assert set(manager.cached) == {"q-image"}
+    assert not manager.cached
+    assert first.free_encoder_mm_hashes == []
     second = scheduler.schedule()
     assert second.num_scheduled_tokens == {"s": 310, "r": 210}
     assert second.scheduled_encoder_inputs == {"s": [0, 1], "r": [0]}
@@ -681,10 +685,10 @@ def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch
 
 # @spec PSTATE-INPUT-007
 def test_input_that_does_not_fit_evicts_no_encoder_cache_entry(monkeypatch):
-    """`p`'s image leaves a 350-slot entry that no request references. `q`'s
-    image takes 200 of the 250 free slots; `s`'s first image fits only by
-    evicting `p`'s entry and its second does not fit even then, so the step
-    leaves `s` unscheduled and keeps `p`'s entry."""
+    """The plain request `p`'s image leaves a 350-slot entry that no request
+    references. `q`'s image takes 200 of the 250 free slots; `s`'s first image
+    fits only by evicting `p`'s entry and its second does not fit even then, so
+    the step leaves `s` unscheduled and keeps `p`'s entry."""
     scheduler = input_driven(
         monkeypatch,
         model=LLAVA,
@@ -693,8 +697,7 @@ def test_input_that_does_not_fit_evicts_no_encoder_cache_entry(monkeypatch):
         **LARGE,
     )
     manager = scheduler.encoder_cache_manager
-    image = with_images("p", 360, ("p-image", 5, 350), continuation=True)
-    open_input_driven(scheduler, "p", image)
+    leave_in_encoder_cache(scheduler, "p-image", 350)
     idle_streams(scheduler, "q", "s")
     assert "p-image" in manager.cached
     scheduler.add_request(with_images("q", 210, ("q-image", 5, 200), continuation=True))
@@ -712,9 +715,10 @@ def test_input_that_does_not_fit_evicts_no_encoder_cache_entry(monkeypatch):
 
 # @spec PSTATE-INPUT-011 PSTATE-END-001
 def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
-    """`p`'s and `q`'s images leave 50 slots of the cache unused once their
-    step has released them; `r`'s image of 500 slots fits the next step,
-    because the cache counts an entry that no request references as free."""
+    """The images of the plain requests `p` and `q` leave 50 slots of the
+    cache unused once their step has released them; `r`'s image of 500 slots
+    fits the next step, because the cache counts an entry that no request
+    references as free."""
     scheduler = input_driven(
         monkeypatch,
         model=LLAVA,
@@ -723,11 +727,15 @@ def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
         **LARGE,
     )
     manager = scheduler.encoder_cache_manager
-    for req_id, num_tokens, size in (("p", 400, 350), ("q", 300, 200), ("r", 510, 500)):
-        image = with_images(
-            req_id, num_tokens, (f"{req_id}-image", 5, size), continuation=True
+    for req_id, num_tokens, size in (("p", 400, 350), ("q", 300, 200)):
+        scheduler.add_request(
+            with_images(
+                req_id, num_tokens, (f"{req_id}-image", 5, size), resumable=False
+            )
         )
-        open_input_driven(scheduler, req_id, image)
+    open_input_driven(
+        scheduler, "r", with_images("r", 510, ("r-image", 5, 500), continuation=True)
+    )
 
     first, _ = rows_step(scheduler)
     assert first.num_scheduled_tokens == {"p": 400, "q": 300}
@@ -736,6 +744,315 @@ def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
 
     assert second.num_scheduled_tokens == {"r": 510}
     assert second.scheduled_encoder_inputs == {"r": [0]}
+
+
+class _CopyCountingDict(OrderedDict):
+    """An `EncoderCacheManager.freeable` that counts the entries its copies
+    read."""
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.num_copied = 0
+
+    def copy(self) -> "_CopyCountingDict":
+        self.num_copied += len(self)
+        return _CopyCountingDict(self)
+
+
+UNIT_CACHE = 4096
+"""An encoder cache that the one-embedding units of a few streams fill within
+the test."""
+
+
+def with_unit(req_id: str, identifier: str, **kwargs) -> Request:
+    """A two-token input whose one image `identifier` takes one encoder-cache
+    slot."""
+    return with_images(req_id, 2, (identifier, 1, 1), **kwargs)
+
+
+def unit_scheduler(monkeypatch, num_streams: int):
+    """A scheduler of an input-driven llava model whose encoder cache holds
+    `UNIT_CACHE` embeddings, with a counting `freeable`. The model ignores
+    positions, so that a stream takes any number of inputs."""
+    scheduler = input_driven(
+        monkeypatch,
+        facts={"persistent_state_reads_positions": False},
+        model=LLAVA,
+        max_num_seqs=num_streams,
+        encoder_cache_size=UNIT_CACHE,
+        **LARGE,
+    )
+    manager = scheduler.encoder_cache_manager
+    assert manager.cache_size == UNIT_CACHE
+    manager.freeable = _CopyCountingDict(manager.freeable)
+    return scheduler
+
+
+# @spec PSTATE-HIST-012 PSTATE-INPUT-007
+def test_stream_keeps_no_released_encoder_cache_entry(monkeypatch):
+    """Four streams send inputs of one unique one-slot image each, more units
+    in all than the encoder cache holds. After each step the cache holds no
+    entry that a stream released, the next scheduler output reports each
+    released identifier once, and no step copies an entry of `freeable` that
+    it does not evict."""
+    num_streams = 4
+    num_steps = UNIT_CACHE // num_streams + 100
+    scheduler = unit_scheduler(monkeypatch, num_streams)
+    manager = scheduler.encoder_cache_manager
+    streams = [f"s{i}" for i in range(num_streams)]
+    idle_streams(scheduler, *streams)
+    sent: list[str] = []
+    reported: list[str] = []
+    for step in range(num_steps):
+        for req_id in streams:
+            identifier = f"{req_id}-unit-{step}"
+            scheduler.add_request(with_unit(req_id, identifier, continuation=True))
+            sent.append(identifier)
+        output, _ = rows_step(scheduler)
+        assert len(output.num_scheduled_tokens) == num_streams
+        reported.extend(output.free_encoder_mm_hashes)
+        assert manager.freeable.num_copied == 0
+        assert not manager.freeable
+        assert not manager.cached
+        assert manager.num_free_slots == UNIT_CACHE
+    reported.extend(scheduler.schedule().free_encoder_mm_hashes)
+
+    assert manager.freeable.num_copied == 0
+    assert sorted(reported) == sorted(sent)
+
+
+# @spec PSTATE-HIST-012 PSTATE-INPUT-007
+def test_plain_requests_keep_their_released_entries_and_cost_no_copy(monkeypatch):
+    """Plain requests of one-slot images leave their entries in the encoder
+    cache with no request referencing them, as for any model. A stream's input
+    scheduled beside those entries copies none of them, and the stream's own
+    entry leaves the cache once the step has released it."""
+    num_plain = 500
+    scheduler = unit_scheduler(monkeypatch, 4)
+    manager = scheduler.encoder_cache_manager
+    plain = [f"plain-{i}" for i in range(num_plain)]
+    for req_id in plain:
+        scheduler.add_request(with_unit(req_id, f"{req_id}-image", resumable=False))
+    while any(req_id in scheduler.requests for req_id in plain):
+        rows_step(scheduler)
+    assert list(manager.freeable) == [f"{req_id}-image" for req_id in plain]
+    idle_streams(scheduler, "s")
+    manager.freeable.num_copied = 0
+
+    scheduler.add_request(with_unit("s", "s-image", continuation=True))
+    output, _ = rows_step(scheduler)
+
+    assert output.num_scheduled_tokens == {"s": 2}
+    assert manager.freeable.num_copied == 0
+    assert list(manager.freeable) == [f"{req_id}-image" for req_id in plain]
+    assert "s-image" not in manager.cached
+    assert "s-image" in scheduler.schedule().free_encoder_mm_hashes
+
+
+# @spec PSTATE-HIST-012 PSTATE-END-014
+@pytest.mark.parametrize("num_embeds", [1, 2])
+def test_identifier_a_stream_released_is_encoded_again_at_its_new_count(
+    monkeypatch, num_embeds
+):
+    """`s`'s second input repeats the identifier of its first input's one-slot
+    image, which the stream released and the cache evicted. The cache holds no
+    entry to compare, so core schedules the image to encode again. With
+    another embedding count, the step that encodes it also tells the worker to
+    drop the old tensor first; with the same count, the worker keeps it."""
+    scheduler = input_driven(monkeypatch, model=LLAVA)
+    idle_streams(scheduler, "s")
+    scheduler.add_request(with_images("s", 4, ("shared", 1, 1), continuation=True))
+    first, _ = rows_step(scheduler)
+    assert first.scheduled_encoder_inputs == {"s": [0]}
+    scheduler.add_request(
+        with_images("s", 4, ("shared", 1, num_embeds), continuation=True)
+    )
+
+    second, _ = rows_step(scheduler)
+
+    assert second.scheduled_encoder_inputs == {"s": [0]}
+    assert ("shared" in second.free_encoder_mm_hashes) == (num_embeds != 1)
+    assert "shared" in scheduler.schedule().free_encoder_mm_hashes
+
+
+# @spec PSTATE-END-014
+def test_victim_allocated_again_at_another_count_is_encoded_afresh(monkeypatch):
+    """The plain request `p` leaves its 300-slot image `shared` unreferenced.
+    `r`'s input evicts it to fit a 400-slot image, then repeats `shared` at
+    100 slots. `r`'s step encodes `shared` and tells the worker to drop the
+    300-slot tensor first."""
+    scheduler = input_driven(
+        monkeypatch,
+        model=LLAVA,
+        max_num_seqs=2,
+        encoder_cache_size=ENCODER_CACHE,
+        **LARGE,
+    )
+    scheduler.add_request(with_images("p", 310, ("shared", 5, 300), resumable=False))
+    rows_step(scheduler)
+    assert "shared" in scheduler.encoder_cache_manager.freeable
+    open_input_driven(
+        scheduler,
+        "r",
+        with_images(
+            "r", 515, ("filler", 5, 400), ("shared", 410, 100), continuation=True
+        ),
+    )
+
+    output, _ = rows_step(scheduler)
+
+    assert output.scheduled_encoder_inputs == {"r": [0, 1]}
+    assert "shared" in output.free_encoder_mm_hashes
+
+
+class _WorkerEncoderCache:
+    """What the worker does with the encoder cache in a step: it drops the
+    reported identifiers, encodes each scheduled item it does not hold, and
+    gathers every feature of a scheduled request at its embedding count."""
+
+    def __init__(self) -> None:
+        self.num_embeds: dict[str, int] = {}
+        self.features: dict[str, list] = {}
+
+    def execute(self, output) -> list[str]:
+        for mm_hash in output.free_encoder_mm_hashes:
+            self.num_embeds.pop(mm_hash, None)
+        for new_req in output.scheduled_new_reqs:
+            self.features[new_req.req_id] = list(new_req.mm_features)
+        cached_reqs = output.scheduled_cached_reqs
+        for req_id in cached_reqs.new_prompt_token_ids:
+            self.features[req_id].clear()
+        for req_id, features in cached_reqs.new_mm_features.items():
+            self.features[req_id].extend(features)
+        for req_id, input_ids in output.scheduled_encoder_inputs.items():
+            for input_id in input_ids:
+                feature = self.features[req_id][input_id]
+                self.num_embeds.setdefault(
+                    feature.identifier, feature.mm_position.get_num_embeds()
+                )
+        errors = []
+        for req_id in output.num_scheduled_tokens:
+            for feature in self.features.get(req_id, []):
+                held = self.num_embeds.get(feature.identifier)
+                needed = feature.mm_position.get_num_embeds()
+                if held != needed:
+                    errors.append(
+                        f"{req_id} needs {feature.identifier}@{needed}, "
+                        f"worker holds {held}"
+                    )
+        for req_id in output.finished_req_ids:
+            self.features.pop(req_id, None)
+        return errors
+
+
+def _check_encoder_cache(manager, worker: _WorkerEncoderCache) -> list[str]:
+    """The manager's bookkeeping agrees with itself and with the worker."""
+    errors = []
+    held = sum(manager.num_embeds_by_hash.values())
+    if manager.num_free_slots != manager.cache_size - held:
+        errors.append("free slots")
+    if manager.num_freeable_slots != manager.num_free_slots + sum(
+        manager.freeable.values()
+    ):
+        errors.append("freeable slots")
+    if set(manager.freeable) != {h for h, refs in manager.cached.items() if not refs}:
+        errors.append("freeable is not the unreferenced entries")
+    if len(manager.freed) != len(manager.freed_num_embeds):
+        errors.append("freed counts out of step")
+    for mm_hash, num_embeds in manager.num_embeds_by_hash.items():
+        if worker.num_embeds.get(mm_hash) != num_embeds:
+            errors.append(f"{mm_hash}@{num_embeds} not on the worker")
+    unreported = set(worker.num_embeds) - set(manager.cached) - set(manager.freed)
+    if unreported:
+        errors.append(f"worker keeps unreported entries {sorted(unreported)[:4]}")
+    return errors
+
+
+_FUZZ_SIZES = (1, 1, 2, 40, 150, 290)
+_FUZZ_POOL = {f"pool{i}": _FUZZ_SIZES[i % len(_FUZZ_SIZES)] for i in range(8)}
+
+
+def _fuzz_input(rng, req_id: str, next_id, **kwargs) -> Request:
+    """An input of one to three images: mostly fresh identifiers, otherwise a
+    shared identifier, sometimes at another count than usual."""
+    images: list[tuple[str, int, int]] = []
+    offset, total = 1, 0
+    counts: dict[str, int] = {}
+    for _ in range(rng.choice((1, 1, 1, 2, 3))):
+        if rng.random() < 0.6:
+            identifier, num_embeds = f"u{next(next_id)}", rng.choice(_FUZZ_SIZES)
+        else:
+            identifier = rng.choice(list(_FUZZ_POOL))
+            num_embeds = _FUZZ_POOL[identifier]
+            if rng.random() < 0.2:
+                num_embeds = rng.choice(_FUZZ_SIZES)
+        # A request names an identifier at one count.
+        num_embeds = counts.setdefault(identifier, num_embeds)
+        if total + num_embeds > 500:
+            continue
+        total += num_embeds
+        images.append((identifier, offset, num_embeds))
+        offset += num_embeds + 1
+    if not images:
+        images.append((f"u{next(next_id)}", 1, 1))
+        offset = 3
+    return with_images(req_id, offset + 1, *images, **kwargs)
+
+
+# @spec PSTATE-HIST-012 PSTATE-INPUT-007 PSTATE-END-014
+@pytest.mark.parametrize("seed", range(8))
+def test_encoder_cache_matches_the_worker_under_mixed_traffic(monkeypatch, seed):
+    """Six lanes of streams and a flow of plain requests repeat identifiers,
+    sometimes at another count, through a 600-slot cache under asynchronous
+    scheduling. After every step the worker holds every feature a scheduled
+    request needs at its count, keeps no entry the manager neither holds nor
+    reported, and the manager's slot counts agree with its entries."""
+    rng = random.Random(seed)
+    scheduler = input_driven(
+        monkeypatch,
+        facts={"persistent_state_reads_positions": False},
+        model=LLAVA,
+        encoder_cache_size=ENCODER_CACHE,
+        max_num_seqs=9,
+        async_scheduling=True,
+        **LARGE,
+    )
+    manager = scheduler.encoder_cache_manager
+    worker = _WorkerEncoderCache()
+    next_id = itertools.count()
+    lanes: dict[int, str | None] = {}
+    num_streams = num_plain = 0
+    previous = None
+    for step in range(150):
+        for lane in range(6):
+            req_id = lanes.get(lane)
+            if req_id is None or req_id not in scheduler.requests:
+                req_id = f"s{num_streams}"
+                num_streams += 1
+                if scheduler.admit_stream(admission_request(req_id)) is not None:
+                    lanes[lane] = None
+                    continue
+                lanes[lane] = req_id
+            queued = len(scheduler.requests[req_id].streaming_queue or ())
+            draw = rng.random()
+            if queued < 2 and draw < 0.7:
+                scheduler.add_request(
+                    _fuzz_input(rng, req_id, next_id, continuation=True)
+                )
+            elif draw > 0.97:
+                scheduler.add_request(close(req_id))
+                lanes[lane] = None
+        if rng.random() < 0.4:
+            scheduler.add_request(
+                _fuzz_input(rng, f"p{num_plain}", next_id, resumable=False)
+            )
+            num_plain += 1
+        output = scheduler.schedule()
+        errors = worker.execute(output) + _check_encoder_cache(manager, worker)
+        assert not errors, f"step {step}: {errors}"
+        if previous is not None:
+            scheduler.update_from_output(previous, rows_runner_output(previous, {}))
+        previous = output
 
 
 # @spec PSTATE-END-014 PSTATE-INPUT-011 PSTATE-INPUT-032
