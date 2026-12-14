@@ -39,6 +39,7 @@ from .test_persistent_state_scheduler import (
     encoder_decoder,
     fail_allocation,
     free_blocks,
+    hold_cached_image,
     image_scheduler,
     make_scheduler,
     new_request_data,
@@ -897,12 +898,14 @@ def test_allocation_failure_drops_the_row_its_ending_update_collects(
 def _rejected_after(scheduler, req_id: str, *inputs: int, plain: bool = False):
     """Open `req_id` with `inputs` and then an input whose image reuses the
     cached image's identifier with another embedding count, or add it as a
-    plain request with that one input.
+    plain request with that one input. A request opened first holds the cached
+    image in the step that reaches that input (`hold_cached_image`).
 
     Returns:
         The request the scheduler holds.
 
     """
+    hold_cached_image(scheduler, after=len(inputs))
     if plain:
         request = reusing_cached_image(req_id, resumable=False)
         scheduler.add_request(request)
@@ -929,7 +932,7 @@ def test_rejection_ends_the_stream_in_the_update_that_collects_its_last_row(
     The update of N-2 publishes that row's report alone; the walk of N+1 runs
     `b`'s input and no input of `a`; the update of N-1 publishes its report
     and then the rejection."""
-    scheduler = image_scheduler(monkeypatch, async_scheduling=True)
+    scheduler = image_scheduler(monkeypatch, async_scheduling=True, max_num_seqs=3)
     request = _rejected_after(scheduler, "a", 4, 5)
     scheduler.add_request(update("a", 4))
     first, second = schedule_two_rows(scheduler, "a")

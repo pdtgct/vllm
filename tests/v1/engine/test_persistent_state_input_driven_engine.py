@@ -33,6 +33,7 @@ from tests.v1.core.test_persistent_state_scheduler import (
     REPEATS,
     STATE_FACTS,
     TOKEN,
+    hold_cached_image,
     image_scheduler,
     make_scheduler,
     reusing_cached_image,
@@ -68,7 +69,8 @@ from tests.v1.engine.test_persistent_state_engine import (
     load_stub_models,
 )
 from vllm import LLM, SamplingParams
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig
+from vllm.config.ec_manager_config import EncoderCacheManagerConfig
 from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
@@ -1202,7 +1204,8 @@ def test_step_raises_the_rejection_of_a_plain_request_after_the_step_outputs(
         engine.add_request(req_id, _core_request(req_id, [1, 2]), _params())
         for req_id in ("running", "rejected")
     ]
-    scheduler = image_scheduler(monkeypatch)
+    scheduler = image_scheduler(monkeypatch, max_num_seqs=3)
+    hold_cached_image(scheduler)
     scheduler.add_request(stream_input(running_id, 4, resumable=False))
     scheduler.add_request(reusing_cached_image(rejected_id, resumable=False))
     _, outputs = rows_step(scheduler, {running_id: [TOKEN]})
@@ -1238,3 +1241,24 @@ def test_plain_request_keeps_what_a_stream_is_refused(monkeypatch, carried, sour
 
     assert core.scheduler.has_request("plain")
     assert core.output_queue.published == []
+
+
+# @spec PSTATE-DECL-005 PSTATE-INPUT-041
+def test_input_driven_model_refuses_a_custom_encoder_cache_manager():
+    """A custom manager could keep entries that no request references."""
+    base = EngineArgs(**_engine_kwargs(INPUT_DRIVEN_ARCH)).create_engine_config()
+    manager_cls = "vllm.v1.core.encoder_cache_manager.EncoderCacheManager"
+
+    with pytest.raises(
+        ValueError,
+        match="ec_manager_config.encoder_cache_manager_cls is not supported "
+        "for this model",
+    ):
+        VllmConfig(
+            model_config=base.model_config,
+            cache_config=base.cache_config,
+            scheduler_config=base.scheduler_config,
+            ec_manager_config=EncoderCacheManagerConfig(
+                encoder_cache_manager_cls=manager_cls
+            ),
+        )
