@@ -41,6 +41,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
+    SingleUseEncoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -377,20 +378,18 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         encoder_cache_size = mm_budget.encoder_cache_size if mm_budget else 0
         manager_cls_obj = vllm_config.ec_manager_config.get_encoder_cache_manager_obj()
         if manager_cls_obj is None:
-            manager_cls_obj = (
-                EncoderDecoderCacheManager
-                if self.is_encoder_decoder
-                else EncoderCacheManager
-            )
+            if self.is_encoder_decoder:
+                manager_cls_obj = EncoderDecoderCacheManager
+            elif self.input_driven:
+                # @spec PSTATE-INPUT-041: every input runs whole and releases
+                # its items in the step that schedules it, so no entry is
+                # read in a later step.
+                manager_cls_obj = SingleUseEncoderCacheManager
+            else:
+                manager_cls_obj = EncoderCacheManager
         self.encoder_cache_manager = manager_cls_obj.create_manager(
             cache_size=encoder_cache_size, vllm_config=vllm_config
         )
-        if self.input_driven and not self.is_encoder_decoder:
-            # @spec PSTATE-HIST-012: a stream's released entries leave the cache
-            # at once, so a later input can repeat an identifier at another
-            # count. The scheduler never preempts (PSTATE-PRES-001), so every
-            # entry allocated in a step is encoded in it.
-            self.encoder_cache_manager.reports_count_changes = True
         # Without chunked prefill, all of a prompt's multimodal items are
         # encoded in the step that prefills it, so must fit the cache together.
         # Reported to frontends, which reject requests exceeding it.
@@ -3537,10 +3536,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
                 self._free_encoder_input(request, input_id)
 
     def _free_encoder_input(self, request: Request, input_id: int) -> None:
-        if self._evicts_released_entries(request):
-            self.encoder_cache_manager.free_encoder_input(request, input_id, evict=True)
-        else:
-            self.encoder_cache_manager.free_encoder_input(request, input_id)
+        self.encoder_cache_manager.free_encoder_input(request, input_id)
         if self.ec_connector is not None:
             self.ec_connector.update_state_after_free(request, input_id)
 
@@ -3845,7 +3841,7 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
             connector_delay_free_blocks |= ec_delay_free
 
         if not self._encoder_inputs_freed_at_schedule():
-            self._release_encoder_cache(request)
+            self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self.deferred_inputs.pop(request, None)
         request_id = request.request_id
