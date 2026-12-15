@@ -237,6 +237,34 @@ def _request(
     return request
 
 
+def test_skipped_resumed_session_does_not_over_admit_worker_slot():
+    """A session given its next input keeps its worker slot until it is
+    scheduled again. When a step skips it, here for max_loras, a new request
+    must not take that slot."""
+    scheduler = create_scheduler(max_num_seqs=2, lora_config=LoRAConfig(max_loras=1))
+    slots = WorkerSlots(max_num_reqs=2)
+    scheduler.add_request(_request("session", resumable=True, lora_id=2))
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["session"], [[STOP_TOKEN]]))
+
+    scheduler.add_request(_request("busy", lora_id=1))
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(out, _model_runner_output(["busy"], [[42]]))
+
+    scheduler.add_request(_request("session", resumable=True))
+    scheduler.add_request(_request("new"))
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {"busy"}
+
+    scheduler.update_from_output(out, _model_runner_output(["busy"], [[STOP_TOKEN]]))
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {"session", "new"}
+
+
 def test_session_resumed_by_queued_input_keeps_worker_slot_until_aborted():
     """A session that stops with its next input queued resumes at once and keeps
     its worker slot through a step that skips it. An abort frees the slot."""

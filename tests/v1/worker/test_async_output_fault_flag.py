@@ -187,3 +187,20 @@ def test_flagged_row_with_an_invalid_count_is_reported_as_row_bound_exceeded_onl
 
     assert output.row_bound_exceeded_req_ids == {"a", "c"}
     assert output.failed_req_ids == {"b"}
+
+
+def test_host_reported_row_with_an_invalid_count_is_row_bound_exceeded_only():
+    model_runner_output = ModelRunnerOutput(req_ids=list(ROW_IDS))
+    out = _row_output(
+        torch.zeros(len(ROW_IDS), dtype=torch.bool, device="cuda"),
+        model_runner_output,
+        row_bound_exceeded=torch.tensor([True, False, True], device="cuda"),
+    )
+    # The runner attaches `take_failed_requests()` after building the output.
+    model_runner_output.failed_req_ids = {"a", "b"}
+    out.copy_row_statuses()
+
+    output = out.get_output()
+
+    assert output.failed_req_ids == {"b"}
+    assert output.row_bound_exceeded_req_ids == {"a", "c"}

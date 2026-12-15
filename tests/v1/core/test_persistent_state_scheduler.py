@@ -12,17 +12,22 @@ helpers below serve the input-driven stream tests in the sibling
 `test_persistent_state_input_driven_*` files.
 """
 
+import logging
 import math
 
 import pytest
 import torch
 
-from vllm.config import ModelConfig
+from vllm.config import LoRAConfig, ModelConfig
+from vllm.exceptions import GenerationError
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import PlaceholderRange
+from vllm.outputs import RequestError
 from vllm.sampling_params import (
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
+    StructuredOutputsParams,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.interface import PauseState
@@ -31,6 +36,7 @@ from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output.request import StructuredOutputRequest
 
 from .utils import EOS_TOKEN_ID, create_requests, create_scheduler, full_layer
 
@@ -199,6 +205,15 @@ def open_stream(
     request = stream_input(req_id, num_tokens, **kwargs)
     scheduler.add_request(request)
     run_turn(scheduler, req_id, tokens)
+    return request
+
+
+def park_after_two_turns(scheduler) -> Request:
+    """A stream whose first turn took 20 tokens and second turn 10 more."""
+    request = open_stream(scheduler, "s", 20, [EOS])
+    scheduler.add_request(update("s", 10))
+    run_turn(scheduler, "s", [EOS])
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     return request
 
 
@@ -399,6 +414,21 @@ def over_the_encoder_compute_budget(scheduler, req_id: str, **kwargs) -> Request
     return request
 
 
+def with_audio(req_id: str, identifier: str, num_embeds: int, **kwargs) -> Request:
+    """`stream_input` of four tokens for an encoder-decoder model whose one audio
+    item, at position 0, takes `num_embeds` encoder-cache slots."""
+    request = stream_input(
+        req_id,
+        4,
+        mm_hashes_list=[[identifier]],
+        mm_positions=[[PlaceholderRange(offset=0, length=num_embeds)]],
+        **kwargs,
+    )
+    for feature in request.mm_features:
+        feature.modality = "audio"
+    return request
+
+
 LLAVA = "llava-hf/llava-1.5-7b-hf"
 LARGE = {"max_model_len": 1024, "max_num_batched_tokens": 2048}
 """Room for inputs whose images exceed the smallest llava encoder cache."""
@@ -493,7 +523,122 @@ def test_allocation_failure_does_not_preempt_state_request(monkeypatch):
     assert not output.preempted_req_ids
 
 
+@pytest.mark.parametrize(
+    ("tokens", "resumable"),
+    [([TOKEN], True), ([EOS], True), ([TOKEN], False)],
+    ids=["running_stream", "parked_stream", "single_request"],
+)
+def test_reset_running_requests_refused_while_state_request_held(
+    monkeypatch, tokens, resumable
+):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "held-1", 4, tokens, resumable=resumable)
+
+    with pytest.raises(RuntimeError, match="held-1"):
+        scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    assert scheduler.requests["held-1"] is request
+    assert request.status in (
+        RequestStatus.RUNNING,
+        RequestStatus.WAITING_FOR_STREAMING_REQ,
+    )
+
+
+def test_reset_running_requests_still_preempts_ordinary_stream():
+    scheduler = create_scheduler(max_num_seqs=1)
+    request = open_stream(scheduler, "s", 4, [TOKEN])
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    assert request.status == RequestStatus.PREEMPTED
+
+
 # Page initialization and reuse
+
+
+@pytest.mark.parametrize(
+    ("request_kwargs", "tokens", "ending"),
+    [
+        ({}, [TOKEN], "abort"),
+        ({}, [EOS], "abort"),
+        ({}, [EOS], "close"),
+        ({"stop_token_ids": [STOP_TOKEN]}, [TOKEN, STOP_TOKEN], None),
+        ({"max_tokens": 2}, [TOKEN, TOKEN], None),
+    ],
+    ids=["abort_running", "abort_parked", "close_parked", "stop_token", "length"],
+)
+def test_terminal_finish_returns_state_page_and_row(
+    monkeypatch, request_kwargs, tokens, ending
+):
+    scheduler = make_scheduler(monkeypatch)
+    free_before = free_blocks(scheduler)
+    open_stream(scheduler, "s", 4, tokens, **request_kwargs)
+    assert free_blocks(scheduler) == free_before - (ending is not None)
+
+    if ending == "abort":
+        scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+    elif ending == "close":
+        scheduler.add_request(close("s"))
+
+    assert "s" not in scheduler.requests
+    assert free_blocks(scheduler) == free_before
+    assert num_rows(scheduler) == 0
+
+
+def test_aborted_admission_releases_its_row(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    free_before = free_blocks(scheduler)
+    scheduler.admit_stream(admission_request("a"))
+
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+
+    assert "a" not in scheduler.requests
+    assert num_rows(scheduler) == 0
+    assert free_blocks(scheduler) == free_before
+
+
+@pytest.mark.parametrize("admitted", [False, True], ids=["opened", "admitted"])
+def test_first_schedule_of_a_stream_carries_no_computed_tokens(monkeypatch, admitted):
+    scheduler = make_scheduler(monkeypatch)
+    if admitted:
+        scheduler.admit_stream(admission_request("s"))
+        idle, _ = step(scheduler)
+        assert not idle.num_scheduled_tokens
+        scheduler.add_request(update("s", 6))
+    else:
+        scheduler.add_request(stream_input("s", 6))
+
+    first, _ = step(scheduler)
+
+    assert new_request_data(first, "s").num_computed_tokens == 0
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "num_computed_tokens"), [(False, 1), (True, 5)], ids=["state", "hybrid"]
+)
+def test_resumed_turn_carries_its_computed_frontier(
+    monkeypatch, hybrid, num_computed_tokens
+):
+    scheduler = make_scheduler(monkeypatch, hybrid=hybrid)
+    open_stream(scheduler, "s", 4, [TOKEN, EOS])
+    scheduler.add_request(update("s", 4))
+
+    resumed, _ = step(scheduler)
+
+    assert new_request_data(resumed, "s").num_computed_tokens == num_computed_tokens
+
+
+def test_reused_page_is_fresh_for_its_new_owner(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=1, num_blocks=2)
+    open_stream(scheduler, "old", 4, [TOKEN])
+    old_blocks = scheduler.kv_cache_manager.get_block_ids("old")
+    scheduler.finish_requests("old", RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(stream_input("new", 4))
+
+    output, _ = step(scheduler)
+
+    assert scheduler.kv_cache_manager.get_block_ids("new") == old_blocks
+    assert new_request_data(output, "new").num_computed_tokens == 0
 
 
 # Fixed page address
@@ -509,7 +654,161 @@ def state_pages(scheduler, req_id: str) -> list[list[int]]:
     ]
 
 
+def sent_state_pages(scheduler, output, req_id: str) -> list[list[int]] | None:
+    """The state-group block ids one step sends the worker for `req_id`: all
+    of them for a newly scheduled row, the appended ones for a running row."""
+    groups = [
+        group_id
+        for group_id, group in enumerate(scheduler.kv_cache_config.kv_cache_groups)
+        if not group.manager_config.recomputable
+    ]
+    if any(r.req_id == req_id for r in output.scheduled_new_reqs):
+        block_ids = new_request_data(output, req_id).block_ids
+        return [list(block_ids[g]) for g in groups]
+    cached = output.scheduled_cached_reqs
+    if req_id not in cached.req_ids:
+        return None
+    new_block_ids = cached.new_block_ids[cached.req_ids.index(req_id)]
+    if new_block_ids is None:
+        return [[] for _ in groups]
+    return [list(new_block_ids[g]) for g in groups]
+
+
+@pytest.mark.parametrize("hybrid", [False, True], ids=["state", "hybrid"])
+def test_state_page_keeps_its_block_id_across_turns_parks_folds_and_compaction(
+    monkeypatch, hybrid
+):
+    """The worker never sees another page for a held stream: each resumed turn
+    carries the first turn's state block ids, and no step appends one."""
+    scheduler = make_scheduler(monkeypatch, hybrid=hybrid)
+    request = stream_input("s", 20)
+    scheduler.add_request(request)
+    first, _ = step(scheduler, {"s": TOKEN})
+    pages = state_pages(scheduler, "s")
+    assert sent_state_pages(scheduler, first, "s") == pages
+    assert all(len(group_pages) == 1 for group_pages in pages)
+
+    def check(output) -> None:
+        sent = sent_state_pages(scheduler, output, "s")
+        assert sent in (None, pages, [[] for _ in pages])
+        assert state_pages(scheduler, "s") == pages
+
+    # A park, idle steps while parked, then a resume that compacts.
+    check(step(scheduler, {"s": EOS})[0])
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    for _ in range(2):
+        check(step(scheduler)[0])
+    scheduler.add_request(update("s", 10))
+    resumed, _ = step(scheduler, {"s": TOKEN})
+    assert sent_state_pages(scheduler, resumed, "s") == pages
+    check(resumed)
+
+    # A fold of an input queued before the stop, then a second fold.
+    for num_tokens in (5, 3):
+        scheduler.add_request(update("s", num_tokens))
+        check(step(scheduler, {"s": EOS})[0])
+        folded, _ = step(scheduler, {"s": TOKEN})
+        assert sent_state_pages(scheduler, folded, "s") == pages
+        check(folded)
+    assert request.status == RequestStatus.RUNNING
+    if not hybrid:
+        assert request.position_offset > 0
+
+
+@pytest.mark.parametrize("ending", ["close", "abort"])
+def test_state_page_goes_to_another_request_only_after_terminal_finish(
+    monkeypatch, ending
+):
+    """With one page in the pool, a waiting request gets it neither while the
+    stream runs nor while it is parked or folds, only once the stream ends."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=1, num_blocks=2)
+    open_stream(scheduler, "s", 4, [TOKEN])
+    pages = state_pages(scheduler, "s")
+    scheduler.add_request(stream_input("other", 4, resumable=False))
+
+    def assert_not_handed_over(output) -> None:
+        assert "other" not in output.num_scheduled_tokens
+        assert scheduler.kv_cache_manager.get_block_ids("other") == ([],)
+        assert state_pages(scheduler, "s") == pages
+
+    assert_not_handed_over(step(scheduler, {"s": EOS})[0])
+    assert_not_handed_over(step(scheduler)[0])
+    scheduler.add_request(update("s", 2))
+    assert_not_handed_over(step(scheduler, {"s": TOKEN})[0])
+    scheduler.add_request(update("s", 3))
+    assert_not_handed_over(step(scheduler, {"s": EOS})[0])
+    assert_not_handed_over(step(scheduler, {"s": EOS})[0])
+    assert scheduler.requests["s"].status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    if ending == "close":
+        scheduler.add_request(close("s"))
+    else:
+        scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+    assert "s" not in scheduler.requests
+
+    output, _ = step(scheduler)
+    assert "other" in output.num_scheduled_tokens
+    assert state_pages(scheduler, "other") == pages
+
+
 # Chunked prefill of a state request
+
+
+@pytest.mark.parametrize("hybrid", [False, True], ids=["state", "hybrid"])
+def test_chunked_first_input_runs_on_one_page_initialized_once(monkeypatch, hybrid):
+    """For a model that declares `persistent_state_chunked_prefill`, a first
+    input longer than the step's token budget is prefilled in chunks. Every
+    chunk runs on the page the first chunk allocated, and core initializes
+    that page only in the first chunk's step, so a later chunk continues from
+    the state the earlier chunks wrote. Whether the model's output equals an
+    unchunked run is the stub model's GPU test."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        hybrid=hybrid,
+        facts={"persistent_state_chunked_prefill": True},
+        max_num_batched_tokens=8,
+    )
+    state_groups = [
+        group_id
+        for group_id, group in enumerate(scheduler.kv_cache_config.kv_cache_groups)
+        if not group.manager_config.recomputable
+    ]
+    request = stream_input("s", 20)
+    scheduler.add_request(request)
+
+    chunks, initialized = [], []
+    pages = None
+    for _ in range(8):
+        if request.num_output_tokens:
+            break
+        output = scheduler.schedule()
+        chunks.append(output.num_scheduled_tokens.get("s", 0))
+        initialized.append(output.new_state_block_ids)
+        if pages is None:
+            pages = state_pages(scheduler, "s")
+            assert new_request_data(output, "s").num_computed_tokens == 0
+        else:
+            assert "s" in output.scheduled_cached_reqs.req_ids
+            assert sent_state_pages(scheduler, output, "s") in (
+                None,
+                [[] for _ in pages],
+            )
+        assert state_pages(scheduler, "s") == pages
+        # A partial prefill samples nothing.
+        sampled = [[] if request.is_prefill_chunk else [TOKEN]]
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=["s"], sampled_token_ids=sampled)
+        )
+    else:
+        raise AssertionError(f"no output after chunks {chunks}")
+
+    assert chunks == [8, 8, 4]
+    assert pages is not None and all(len(group) == 1 for group in pages)
+    assert initialized[0] == {
+        group_id: group for group_id, group in zip(state_groups, pages, strict=True)
+    }
+    assert initialized[1:] == [None, None]
+    assert list(request.output_token_ids) == [TOKEN]
 
 
 # Per-request barrier of turn streams
@@ -530,7 +829,76 @@ def test_barrier_holds_state_request_while_its_step_is_in_flight(monkeypatch):
     assert "s" in scheduler.schedule().num_scheduled_tokens
 
 
+def test_waiting_loop_holds_state_request_with_a_step_in_flight(monkeypatch):
+    """The running-loop barrier keeps a parked or resumed turn stream from
+    having a step in flight; the waiting loop checks the same predicate in case
+    another path ever lets one through, so the count is set directly."""
+    scheduler = make_scheduler(monkeypatch, async_scheduling=True)
+    request = open_stream(scheduler, "s", 4, [EOS])
+    scheduler.add_request(update("s", 4))
+    # A resumed request still holds its pages, so it waits in the queue the
+    # waiting loop drains first.
+    assert request in scheduler.kv_holding_waiting
+    request.num_in_flight_tokens = 1
+
+    assert "s" not in scheduler.schedule().num_scheduled_tokens
+
+    request.num_in_flight_tokens = 0
+    assert "s" in scheduler.schedule().num_scheduled_tokens
+
+
+def test_barrier_leaves_other_requests_schedulable(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, async_scheduling=True)
+    scheduler.add_request(stream_input("held", 4))
+    scheduler.schedule()
+    scheduler.add_request(stream_input("other", 4))
+
+    output = scheduler.schedule()
+
+    assert set(output.num_scheduled_tokens) == {"other"}
+
+
+def test_ordinary_model_keeps_async_overlap():
+    scheduler = create_scheduler(async_scheduling=True)
+    scheduler.add_request(stream_input("s", 4))
+    scheduler.schedule()
+
+    assert "s" in scheduler.schedule().num_scheduled_tokens
+
+
 # Turn boundary and position limit
+
+
+def test_eos_parks_state_stream_with_empty_queue(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [EOS])
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.num_waiting_for_streaming_input == 1
+    assert any(scheduler.kv_cache_manager.get_block_ids("s"))
+
+
+def test_eos_folds_queued_input_into_state_stream(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [TOKEN])
+    scheduler.add_request(update("s", 4))
+
+    run_turn(scheduler, "s", [EOS])
+
+    assert request.status == RequestStatus.WAITING
+    assert request in scheduler.resumed_streaming_sessions
+    assert scheduler.num_waiting_for_streaming_input == 0
+
+
+def test_eos_before_close_finishes_state_stream_with_stop(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [TOKEN])
+    scheduler.add_request(close("s"))
+
+    run_turn(scheduler, "s", [EOS])
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert "s" not in scheduler.requests
 
 
 def test_inputs_accepted_before_close_run_in_order(monkeypatch):
@@ -548,6 +916,24 @@ def test_inputs_accepted_before_close_run_in_order(monkeypatch):
 
     assert request.status == RequestStatus.FINISHED_STOPPED
     assert "s" not in scheduler.requests
+
+
+@pytest.mark.parametrize("admitted", [False, True], ids=["parked", "never_fed"])
+def test_close_reaching_parked_stream_finishes_it_stopped(monkeypatch, admitted):
+    scheduler = make_scheduler(monkeypatch)
+    free_before = free_blocks(scheduler)
+    if admitted:
+        request = admission_request("s")
+        scheduler.admit_stream(request)
+    else:
+        request = open_stream(scheduler, "s", 4, [EOS])
+
+    scheduler.add_request(close("s"))
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert "s" not in scheduler.requests
+    assert num_rows(scheduler) == 0
+    assert free_blocks(scheduler) == free_before
 
 
 @pytest.mark.parametrize(
@@ -609,6 +995,204 @@ def test_finished_output_marks_whether_it_ends_the_stream(
     assert ("s" in scheduler.requests) is not terminal
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "request_kwargs", "tokens", "status"),
+    [
+        (4, {"max_tokens": 2}, [TOKEN, TOKEN], RequestStatus.FINISHED_LENGTH_CAPPED),
+        (
+            MAX_MODEL_LEN - 2,
+            {},
+            [TOKEN, TOKEN],
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ),
+        (
+            4,
+            {"stop_token_ids": [STOP_TOKEN]},
+            [TOKEN, STOP_TOKEN],
+            RequestStatus.FINISHED_STOPPED,
+        ),
+        (
+            4,
+            {"repetition_detection": REPEATS},
+            [TOKEN, TOKEN],
+            RequestStatus.FINISHED_REPETITION,
+        ),
+    ],
+    ids=["max_tokens", "max_model_len", "stop_token", "repetition"],
+)
+def test_non_resumable_stop_finishes_state_stream_despite_queued_input(
+    monkeypatch, num_tokens, request_kwargs, tokens, status
+):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", num_tokens, tokens[:-1], **request_kwargs)
+    scheduler.add_request(update("s", 4))
+
+    run_turn(scheduler, "s", tokens[-1:])
+
+    assert request.status == status
+    assert "s" not in scheduler.requests
+
+
+@pytest.mark.parametrize("tokens", [[TOKEN], [EOS]], ids=["running", "parked"])
+def test_abort_finishes_state_stream(monkeypatch, tokens):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, tokens)
+
+    scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert "s" not in scheduler.requests
+
+
+def test_update_past_position_limit_finishes_state_stream_length_capped(
+    monkeypatch,
+):
+    scheduler = make_scheduler(monkeypatch)
+    free_before = free_blocks(scheduler)
+    request = park_after_two_turns(scheduler)
+    assert free_blocks(scheduler) < free_before
+
+    scheduler.add_request(update("s", 40))
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert "s" not in scheduler.requests
+    assert request not in scheduler.dropped_streaming_updates
+    assert free_blocks(scheduler) == free_before
+
+
+def test_refused_update_leaves_request_unchanged(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = park_after_two_turns(scheduler)
+    prompt = list(request.prompt_token_ids)
+    offset = request.position_offset
+
+    scheduler.add_request(update("s", 40))
+
+    assert list(request.prompt_token_ids) == prompt
+    assert request.position_offset == offset
+    assert request.num_computed_tokens == len(prompt)
+
+
+def test_position_limit_uses_compacted_length_for_model_without_positions(
+    monkeypatch,
+):
+    scheduler = make_scheduler(
+        monkeypatch, facts={"persistent_state_reads_positions": False}
+    )
+    request = park_after_two_turns(scheduler)
+    assert request.position_offset == 0
+
+    scheduler.add_request(update("s", 40))
+
+    assert request.status == RequestStatus.WAITING
+    assert len(request.prompt_token_ids) == 1 + 40
+    assert request.position_offset == 0
+
+
+def test_position_limit_counts_full_length_for_hybrid_request(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, hybrid=True)
+    request = park_after_two_turns(scheduler)
+    assert request.position_offset == 0
+
+    scheduler.add_request(update("s", 40))
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert "s" not in scheduler.requests
+
+
+@pytest.mark.parametrize(
+    ("reads_positions", "position_offset", "final_num_tokens"),
+    [(True, 19, MAX_MODEL_LEN - 19), (False, 0, MAX_MODEL_LEN)],
+    ids=["reads_positions", "ignores_positions"],
+)
+def test_decode_stops_at_position_limit(
+    monkeypatch, reads_positions, position_offset, final_num_tokens
+):
+    scheduler = make_scheduler(
+        monkeypatch, facts={"persistent_state_reads_positions": reads_positions}
+    )
+    open_stream(scheduler, "s", 20, [EOS])
+    request = scheduler.requests["s"]
+    scheduler.add_request(update("s", 10))
+    assert request.position_offset == position_offset
+
+    for _ in range(MAX_MODEL_LEN):
+        if request.is_finished():
+            break
+        step(scheduler)
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert request.num_tokens == final_num_tokens
+
+
+def test_running_loop_clamps_a_multi_token_step_to_the_position_length(monkeypatch):
+    """A chunked prefill, of a model that declares chunked prefill,
+    continuing in the running loop: with 52 dropped positions, 8 computed
+    tokens and one sampled token a step, only 3 more fit below the position
+    limit, although the budget allows 8. Compaction leaves no request this
+    close to the limit mid-prefill, so the offset is set directly."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts={"persistent_state_chunked_prefill": True},
+        max_num_batched_tokens=8,
+    )
+    request = stream_input("s", 20)
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"s": 8}
+    # A partial prefill samples nothing.
+    scheduler.update_from_output(
+        first, ModelRunnerOutput(req_ids=["s"], sampled_token_ids=[[]])
+    )
+    request.position_offset = MAX_MODEL_LEN - 8 - 1 - 3
+
+    second = scheduler.schedule()
+
+    assert second.num_scheduled_tokens == {"s": 3}
+
+
+@pytest.mark.parametrize(
+    ("hybrid", "reads_positions", "continues"),
+    [(False, True, False), (False, False, True), (True, True, False)],
+    ids=["reads_positions", "ignores_positions", "hybrid"],
+)
+def test_eos_at_position_limit_parks_and_next_update_meets_the_limit(
+    monkeypatch, hybrid, reads_positions, continues
+):
+    scheduler = make_scheduler(
+        monkeypatch,
+        hybrid=hybrid,
+        facts={"persistent_state_reads_positions": reads_positions},
+    )
+    request = open_stream(scheduler, "s", MAX_MODEL_LEN - 1, [EOS])
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    scheduler.add_request(update("s", 4))
+
+    if continues:
+        assert request.status == RequestStatus.WAITING
+        assert len(request.prompt_token_ids) == 1 + 4
+    else:
+        assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert "s" not in scheduler.requests
+
+
+def test_eos_at_turn_budget_parks_state_stream(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [EOS], max_tokens=1)
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+
+def test_eos_at_position_limit_stops_a_single_request(
+    monkeypatch,
+):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", MAX_MODEL_LEN - 1, [EOS], resumable=False)
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+
+
 DUPLEX_FACTS = {"persistent_state_resumable_stops": frozenset({"eos", "max_tokens"})}
 """A model that also declares its per-turn `max_tokens` stop resumable."""
 
@@ -624,6 +1208,199 @@ def test_declared_max_tokens_stop_parks_state_stream(monkeypatch):
     assert any(scheduler.kv_cache_manager.get_block_ids("s"))
     output = finished_output(outputs, "s")
     assert (output.finish_reason, output.terminal) == (FinishReason.LENGTH, False)
+
+
+def test_declared_max_tokens_stop_folds_one_frame_per_turn(monkeypatch):
+    """One token per frame: each input folds at the previous frame's stop, and
+    history stays one frontier token plus the frame."""
+    scheduler = make_scheduler(monkeypatch, facts=DUPLEX_FACTS)
+    request = open_stream(scheduler, "s", 2, [], max_tokens=1)
+    for _ in range(3):
+        scheduler.add_request(update("s", 2, max_tokens=1))
+
+    for _ in range(3):
+        run_turn(scheduler, "s", [TOKEN])
+        assert request.status == RequestStatus.WAITING
+        assert len(request.prompt_token_ids) == 1 + 2
+    run_turn(scheduler, "s", [TOKEN])
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+
+def test_undeclared_max_tokens_stop_ends_state_stream(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [TOKEN], max_tokens=1)
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert "s" not in scheduler.requests
+
+
+def test_max_tokens_stop_at_the_position_limit_ends_state_stream(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, facts=DUPLEX_FACTS)
+    request = open_stream(scheduler, "s", MAX_MODEL_LEN - 1, [TOKEN], max_tokens=1)
+
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    assert "s" not in scheduler.requests
+
+
+def test_model_declaring_only_max_tokens_ends_on_eos(monkeypatch):
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts={"persistent_state_resumable_stops": frozenset({"max_tokens"})},
+    )
+    request = open_stream(scheduler, "s", 4, [EOS])
+
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert "s" not in scheduler.requests
+
+
+@pytest.mark.parametrize(
+    ("parked", "status"),
+    [
+        (False, RequestStatus.FINISHED_LENGTH_CAPPED),
+        (True, RequestStatus.FINISHED_STOPPED),
+    ],
+    ids=["queued_close", "parked_close"],
+)
+def test_close_after_max_tokens_stop_takes_its_status_from_where_it_waits(
+    monkeypatch, parked, status
+):
+    scheduler = make_scheduler(monkeypatch, facts=DUPLEX_FACTS)
+    request = stream_input("s", 4, max_tokens=1)
+    scheduler.add_request(request)
+    if not parked:
+        scheduler.add_request(close("s"))
+
+    _, outputs = step(scheduler, {"s": TOKEN})
+    turn_end = finished_output(outputs, "s")
+    if parked:
+        assert turn_end.terminal is False
+        scheduler.add_request(close("s"))
+        # The engine core publishes this stream's terminal output.
+        assert scheduler.ended_state_streams == [(request, None)]
+    else:
+        assert (turn_end.finish_reason, turn_end.terminal) == (
+            FinishReason.LENGTH,
+            True,
+        )
+
+    assert request.status == status
+    assert "s" not in scheduler.requests
+
+
+class _ReadyGrammar:
+    """Stands for a compiled grammar that accepts every token."""
+
+    def accept_tokens(self, request_id, tokens):
+        return True
+
+    def is_terminated(self):
+        return False
+
+
+@pytest.mark.parametrize("compiled", ["ready", "failed"])
+def test_first_input_of_an_admitted_stream_waits_for_its_grammar(monkeypatch, compiled):
+    scheduler = make_scheduler(monkeypatch)
+    admission = stream_input("s", 0)
+    admission.sampling_params = SamplingParams(
+        max_tokens=100,
+        output_kind=RequestOutputKind.DELTA,
+        structured_outputs=StructuredOutputsParams(regex="a+"),
+    )
+    admission.structured_output_request = StructuredOutputRequest.from_sampling_params(
+        admission.sampling_params
+    )
+    scheduler.admit_stream(admission)
+    first = update("s", 4)
+    first.sampling_params = admission.sampling_params
+
+    scheduler.add_request(first)
+
+    assert admission.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert "s" not in scheduler.schedule().num_scheduled_tokens
+
+    if compiled == "ready":
+        admission.structured_output_request.grammar = _ReadyGrammar()
+        assert "s" in scheduler.schedule().num_scheduled_tokens
+    else:
+        admission.structured_output_request.grammar = ValueError("bad schema")
+        _, outputs = step(scheduler)
+        output = finished_output(outputs, "s")
+        assert (output.finish_reason, output.terminal) == (FinishReason.ERROR, True)
+        assert output.error is not None and output.error.code == "validation_error"
+        assert "s" not in scheduler.requests
+
+
+def structured_stream_input(req_id: str, num_tokens: int, **kwargs) -> Request:
+    request = stream_input(req_id, num_tokens, **kwargs)
+    request.sampling_params = SamplingParams(
+        max_tokens=100,
+        output_kind=RequestOutputKind.DELTA,
+        structured_outputs=StructuredOutputsParams(regex="a+"),
+    )
+    request.structured_output_request = StructuredOutputRequest.from_sampling_params(
+        request.sampling_params
+    )
+    return request
+
+
+@pytest.mark.parametrize("compiled", ["ready", "failed"])
+def test_close_of_a_stream_whose_grammar_failed_ends_it_with_an_error(
+    monkeypatch, compiled
+):
+    scheduler = make_scheduler(monkeypatch)
+    admission = structured_stream_input("s", 0)
+    assert scheduler.admit_stream(admission) is None
+    admission.structured_output_request.grammar = (
+        ValueError("bad schema") if compiled == "failed" else _ReadyGrammar()
+    )
+
+    scheduler.add_request(close("s"))
+
+    [(ended, error)] = scheduler.ended_state_streams
+    assert ended is admission
+    if compiled == "failed":
+        assert admission.status == RequestStatus.FINISHED_ERROR
+        assert error is not None and error.code == "validation_error"
+        assert "bad schema" in error.message
+    else:
+        assert admission.status == RequestStatus.FINISHED_STOPPED
+        assert error is None
+    assert "s" not in scheduler.requests
+
+
+@pytest.mark.parametrize("state_stream", [True, False], ids=["stream", "single"])
+def test_grammar_rejection_ends_a_state_stream_terminally(monkeypatch, state_stream):
+    scheduler = make_scheduler(monkeypatch)
+    request = stream_input("s", 4, resumable=state_stream)
+    scheduler.add_request(request)
+    monkeypatch.setattr(
+        scheduler.structured_output_manager,
+        "accept_tokens",
+        lambda request, tokens: False,
+    )
+
+    _, outputs = step(scheduler)
+
+    output = finished_output(outputs, "s")
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert output.finish_reason == FinishReason.ERROR
+    # Only a stream's output ends it for the frontend; a single request ends
+    # with its finish reason alone.
+    assert output.terminal is state_stream
+    assert "s" not in scheduler.requests
+
+
+def test_hybrid_request_keeps_full_history_on_fold(monkeypatch):
+    scheduler = make_scheduler(monkeypatch, hybrid=True)
+    request = open_stream(scheduler, "s", 20, [TOKEN, EOS])
+
+    scheduler.add_request(update("s", 10))
+
+    assert list(request.prompt_token_ids) == [0] * 20 + [TOKEN] + [0] * 10
+    assert request.num_computed_tokens == 21
+    assert request.position_offset == 0
+    assert len(request.block_hashes) == 1
 
 
 # Bounded history
@@ -651,7 +1428,132 @@ def test_fold_compacts_history_to_frontier_and_new_input(monkeypatch, queued):
     assert request.position_offset == 20
 
 
+def test_second_fold_adds_dropped_tokens_to_position_offset(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = park_after_two_turns(scheduler)
+
+    assert request.position_offset == 19
+
+    scheduler.add_request(update("s", 5))
+
+    assert request.position_offset == 19 + 10
+    assert request.num_computed_tokens == 1
+    assert len(request.prompt_token_ids) == 1 + 5
+
+
+def test_fold_keeps_only_updates_features_relative_to_compacted_prompt(
+    monkeypatch,
+):
+    scheduler = make_scheduler(monkeypatch, model="llava-hf/llava-1.5-7b-hf")
+    request = stream_input(
+        "s",
+        20,
+        mm_hashes_list=[["opening-image"]],
+        mm_positions=[[PlaceholderRange(offset=2, length=5)]],
+    )
+    scheduler.add_request(request)
+    run_turn(scheduler, "s", [EOS])
+    assert [f.identifier for f in request.mm_features] == ["opening-image"]
+
+    scheduler.add_request(
+        update(
+            "s",
+            10,
+            mm_hashes_list=[["update-image"]],
+            mm_positions=[[PlaceholderRange(offset=2, length=3)]],
+        )
+    )
+
+    assert [f.identifier for f in request.mm_features] == ["update-image"]
+    assert request.mm_features[0].mm_position.offset == 1 + 2
+
+    # The scheduler drops a request's reference to an encoder input in the same
+    # `schedule()` that covers its placeholder, so record what it allocates.
+    encoder_cache = scheduler.encoder_cache_manager
+    allocated: list[tuple[str, int, str, set[int], set[str], set[str]]] = []
+    allocate = encoder_cache.allocate
+
+    def recording_allocate(alloc_request, input_id):
+        allocate(alloc_request, input_id)
+        allocated.append(
+            (
+                alloc_request.request_id,
+                input_id,
+                alloc_request.mm_features[input_id].identifier,
+                set(encoder_cache.get_cached_input_ids(alloc_request)),
+                set(encoder_cache.request_hash_refs[alloc_request.request_id]),
+                set(encoder_cache.cached["update-image"]),
+            )
+        )
+
+    monkeypatch.setattr(encoder_cache, "allocate", recording_allocate)
+
+    output = scheduler.schedule()
+
+    # The update's image is the request's only encoder input, at its rebased
+    # offset inside the compacted prompt.
+    assert output.num_scheduled_tokens == {"s": 1 + 10 - 1}
+    assert output.scheduled_encoder_inputs == {"s": [0]}
+    assert allocated == [("s", 0, "update-image", {0}, {"update-image"}, {"s"})]
+    assert "s" not in encoder_cache.cached.get("opening-image", set())
+    assert "opening-image" not in encoder_cache.request_hash_refs.get("s", {})
+
+
+def test_scheduler_queues_stream_inputs_beyond_the_pending_bound(monkeypatch):
+    """`AsyncLLM` bounds pending inputs by backpressure; the scheduler ends no
+    stream for the length of its queue."""
+    scheduler = make_scheduler(monkeypatch)
+    request = open_stream(scheduler, "s", 4, [TOKEN])
+    bound = scheduler.scheduler_config.max_pending_stream_inputs
+
+    for _ in range(bound + 2):
+        scheduler.add_request(update("s", 4))
+    scheduler.add_request(close("s"))
+
+    assert len(request.streaming_queue) == bound + 3
+    assert not request.is_finished()
+
+
 # Admission
+
+
+def test_admitted_stream_is_a_parked_request_with_an_empty_prompt(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = admission_request("a")
+
+    assert scheduler.admit_stream(request) is None
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.requests["a"] is request
+    assert request in scheduler.waiting
+    assert scheduler.num_waiting_for_streaming_input == 1
+    assert len(request.prompt_token_ids) == 0
+
+
+def test_first_input_becomes_prompt_and_moves_reservation_without_a_gap(
+    monkeypatch,
+):
+    scheduler = make_scheduler(monkeypatch)
+    request = admission_request("a")
+    scheduler.admit_stream(request)
+    assert num_rows(scheduler) == 1
+
+    scheduler.add_request(update("a", 6))
+
+    assert list(request.prompt_token_ids) == [0] * 6
+    assert request.num_prompt_tokens == 6
+    assert request.num_computed_tokens == 0
+    assert request.position_offset == 0
+    assert request.status == RequestStatus.WAITING
+    assert scheduler.num_waiting_for_streaming_input == 0
+    assert request in scheduler.resumed_streaming_sessions
+    assert num_rows(scheduler) == 1
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"a": 6}
+    assert not scheduler.resumed_streaming_sessions
+    assert num_rows(scheduler) == 1
 
 
 def _hold_row(scheduler, kind: str, req_id: str) -> None:
@@ -714,6 +1616,413 @@ def _open(
     return (scheduler.admit_stream if admitted else scheduler.open_stream)(stream)
 
 
+def _wait_for_the_row_b_frees(scheduler) -> Request:
+    """Admit `a` and `b`, which hold both active rows, add the single request
+    `x` of priority 1 and arrival time 1, which waits for a row, and free
+    `b`'s row.
+
+    Returns:
+        `x`, which finishes in the step that runs it.
+
+    """
+    for req_id in ("a", "b"):
+        assert scheduler.admit_stream(admission_request(req_id)) is None
+    single = stream_input("x", 4, resumable=False, max_tokens=1)
+    single.priority = 1
+    single.arrival_time = 1.0
+    scheduler.add_request(single)
+    output, _ = step(scheduler)
+    assert "x" not in output.num_scheduled_tokens
+    scheduler.finish_requests("b", RequestStatus.FINISHED_ABORTED)
+    return single
+
+
+@pytest.mark.parametrize(
+    ("policy", "priority"),
+    [("fcfs", 0), ("priority", 1), ("priority", 2)],
+    ids=["fcfs", "equal_priority", "lower_priority"],
+)
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_stream_is_refused_the_row_a_waiting_single_request_takes_next(
+    monkeypatch, mode, opener, policy, priority
+):
+    """The row that `b` frees is `x`'s: `c`, which arrives before `x`, is
+    refused while `x` waits for it and admitted once `x` has run and finished.
+    Under first-come-first-served every waiting single request counts. Under
+    the priority policy `x` counts when its priority is at most `c`'s: an
+    equal priority counts it whatever the arrival order, and so does a
+    higher one."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy=policy
+    )
+    single = _wait_for_the_row_b_frees(scheduler)
+
+    assert _open(scheduler, opener, "c", priority) == "active_limit"
+    assert "c" not in scheduler.requests
+
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"x": 4}
+    assert single.is_finished()
+    assert _open(scheduler, opener, "c", priority) is None
+
+
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_stream_that_outranks_a_waiting_single_request_is_admitted_past_it(
+    monkeypatch, mode, opener
+):
+    """Under the priority policy `c`, of priority 0, precedes `x`, of priority
+    1, in the waiting queue's order, so `x` does not count against `c`'s
+    admission to the row that `b` frees."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy="priority"
+    )
+    _wait_for_the_row_b_frees(scheduler)
+
+    assert _open(scheduler, opener, "c", priority=0, arrival_time=2.0) is None
+    assert "c" in scheduler.requests
+
+
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+@pytest.mark.parametrize("mode", ["turn", "input_driven"])
+def test_row_holders_of_any_priority_count_against_a_stream(monkeypatch, mode, opener):
+    """Under the priority policy `a` and `b`, of priority 5, hold both active
+    rows, and `c`, of priority 0, is refused."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, facts=facts, scheduling_policy="priority"
+    )
+    for req_id in ("a", "b"):
+        assert _open(scheduler, opener, req_id, priority=5) is None
+
+    assert _open(scheduler, opener, "c", priority=0) == "active_limit"
+    assert "c" not in scheduler.requests
+
+
+def _single_with_grammar(req_id: str) -> Request:
+    """A single request whose regex grammar has not compiled."""
+    params = SamplingParams(
+        max_tokens=100,
+        output_kind=RequestOutputKind.DELTA,
+        structured_outputs=StructuredOutputsParams(regex="a+"),
+    )
+    (request,) = create_requests(
+        num_requests=1, num_tokens=4, req_ids=[req_id], sampling_params=params
+    )
+    return request
+
+
+def test_turn_single_request_passes_one_whose_grammar_is_not_ready(monkeypatch):
+    """`a` holds one of two active rows. `x`, whose grammar has not compiled,
+    waits for the other and so counts against a stream's admission; the free
+    row goes to `y`, the first single request behind `x` that a step can run,
+    and `z` waits."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+    assert scheduler.admit_stream(admission_request("a")) is None
+    pending = _single_with_grammar("x")
+    scheduler.add_request(pending)
+    assert pending.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert scheduler.admit_stream(admission_request("c")) == "active_limit"
+    for req_id in ("y", "z"):
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 4}
+
+
+def test_turn_free_row_goes_to_waiting_single_requests_in_priority_order(
+    monkeypatch,
+):
+    """`a` holds one of two active rows. Under the priority policy `y`, which
+    arrived after `x` and outranks it, takes the free row."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    assert scheduler.admit_stream(admission_request("a")) is None
+    for req_id, priority in (("x", 1), ("y", 0)):
+        single = stream_input(req_id, 4, resumable=False)
+        single.priority = priority
+        scheduler.add_request(single)
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 4}
+
+
+@pytest.mark.parametrize("cause", ["max_loras", "encoder_compute", "encoder_cache"])
+def test_turn_single_request_passes_one_the_step_holds_back(monkeypatch, cause):
+    """`a` holds an active row. The step holds `x` back, because the adapter
+    limit holds it back or because its multimodal features, which fit an empty
+    step, do not fit what `w`'s leave of the encoder compute budget or the
+    encoder cache, and the last free row goes to `y`, behind `x`."""
+    if cause == "max_loras":
+        scheduler = make_scheduler(
+            monkeypatch, max_num_seqs=2, lora_config=LoRAConfig(max_loras=1)
+        )
+        running = stream_input("a", 4, resumable=False)
+        running.lora_request = LoRARequest("a-adapter", 1, "/path/a")
+        scheduler.add_request(running)
+        step(scheduler)
+        held_back = stream_input("x", 4, resumable=False)
+        held_back.lora_request = LoRARequest("x-adapter", 2, "/path/x")
+        expected = {"a": 1, "y": 4}
+    else:
+        if cause == "encoder_compute":
+            scheduler = make_scheduler(
+                monkeypatch,
+                max_num_seqs=3,
+                model=WHISPER,
+                max_num_batched_tokens=ENCODER_BUDGET,
+                encoder_cache_size=4 * ENCODER_BUDGET,
+            )
+            # Each item fits the encoder compute budget alone, not both.
+            num_embeds = ENCODER_BUDGET // 2 + 1
+            ahead = with_audio("w", "w-audio", num_embeds, resumable=False)
+            held_back = with_audio("x", "x-audio", num_embeds, resumable=False)
+        else:
+            scheduler = make_scheduler(
+                monkeypatch,
+                max_num_seqs=3,
+                model="llava-hf/llava-1.5-7b-hf",
+                max_model_len=1024,
+                max_num_batched_tokens=2048,
+                encoder_cache_size=600,
+            )
+            # Each image fits the encoder cache alone, not both.
+            ahead, held_back = (
+                stream_input(
+                    req_id,
+                    num_embeds + 10,
+                    resumable=False,
+                    mm_hashes_list=[[f"{req_id}-image"]],
+                    mm_positions=[[PlaceholderRange(offset=5, length=num_embeds)]],
+                )
+                for req_id, num_embeds in (("w", 350), ("x", 300))
+            )
+        assert scheduler.admit_stream(admission_request("a")) is None
+        scheduler.add_request(ahead)
+        expected = {"w": ahead.num_tokens, "y": 4}
+    scheduler.add_request(held_back)
+    scheduler.add_request(stream_input("y", 4, resumable=False))
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == expected
+    assert held_back.status == RequestStatus.WAITING
+
+
+def _first_inputs_behind_a_single_request(scheduler, opener: str) -> Request:
+    """Under the priority policy, give the streams `s1` and `s2`, of priority
+    1, both active rows and first inputs, through `admit_stream` and an input
+    each or through opening ADDs, and add the single request `x`, of priority
+    0, which waits for a row ahead of both first inputs.
+
+    Returns:
+        `x`.
+
+    """
+    for req_id in ("s1", "s2"):
+        stream = stream_input(req_id, 0 if opener == "admit_stream" else 4)
+        stream.priority = 1
+        if opener == "admit_stream":
+            assert scheduler.admit_stream(stream) is None
+        else:
+            assert scheduler.open_stream(stream) is None
+    single = stream_input("x", 4, resumable=False)
+    single.priority = 0
+    scheduler.add_request(single)
+    if opener == "admit_stream":
+        for req_id in ("s1", "s2"):
+            scheduler.add_request(update(req_id, 4))
+    return single
+
+
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+def test_turn_single_request_waiting_for_a_row_passes_for_first_inputs(
+    monkeypatch, opener
+):
+    """`x` outranks the streams that hold both active rows and waits for one.
+    The step passes over `x` and runs both first inputs behind it; `x` keeps
+    its place and takes the row that `s1` frees."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    single = _first_inputs_behind_a_single_request(scheduler, opener)
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"s1": 4, "s2": 4}
+    assert single.status == RequestStatus.WAITING
+    scheduler.finish_requests("s1", RequestStatus.FINISHED_ABORTED)
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"s2": 1, "x": 4}
+
+
+def test_turn_single_request_whose_grammar_compiled_passes_for_a_first_input(
+    monkeypatch,
+):
+    """`x`'s grammar is compiling, so `y` takes the last free row ahead of it.
+    Once the grammar is ready `x` waits for a row, and the step passes over it
+    to run the first input of `s`, which was admitted after `x`. `x` then counts
+    as waiting, not skipped. `x` keeps its place ahead of `z`, which arrived
+    after `y` ran, and takes the row that `y` frees."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+    pending = _single_with_grammar("x")
+    scheduler.add_request(pending)
+    assert pending.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert scheduler.admit_stream(admission_request("s")) is None
+    scheduler.add_request(stream_input("y", 4, resumable=False))
+    output, _ = step(scheduler)
+    assert output.num_scheduled_tokens == {"y": 4}
+    scheduler.add_request(stream_input("z", 4, resumable=False))
+
+    pending.structured_output_request.grammar = _ReadyGrammar()
+    scheduler.add_request(update("s", 4))
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"y": 1, "s": 4}
+    assert pending.status == RequestStatus.WAITING
+    stats = scheduler.make_stats()
+    assert pending not in scheduler.deferred_waiting
+    assert (stats.num_waiting_reqs, stats.num_skipped_waiting_reqs) == (2, 0)
+    scheduler.finish_requests("y", RequestStatus.FINISHED_ABORTED)
+    output, _ = step(scheduler)
+    assert "x" in output.num_scheduled_tokens
+    assert "z" not in output.num_scheduled_tokens
+
+
+def test_turn_first_input_keeps_the_priority_order_of_the_waiting_queue(
+    monkeypatch,
+):
+    """At one priority the streams `a`, `s` and `w` are admitted, the single
+    requests `x`, `y` and `z` then wait, and one active row is free. `s` sits
+    above `x` in the priority queue when its first input arrives, the latest of
+    all; `x`, the earliest single request, still takes the free row."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=4, scheduling_policy="priority"
+    )
+    for arrival, req_id in enumerate(("a", "s", "w")):
+        stream = admission_request(req_id)
+        stream.arrival_time = float(arrival)
+        assert scheduler.admit_stream(stream) is None
+    for arrival, req_id in enumerate(("x", "y", "z"), start=3):
+        single = stream_input(req_id, 4, resumable=False)
+        single.arrival_time = float(arrival)
+        scheduler.add_request(single)
+    first_input = update("s", 4)
+    first_input.arrival_time = 6.0
+    scheduler.add_request(first_input)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"x": 4, "s": 4}
+
+
+def test_turn_parked_streams_take_rows_in_the_arrival_order_of_their_inputs(
+    monkeypatch,
+):
+    """Under the priority policy the streams `a`, `b` and `c` park after a turn,
+    holding their pages. Their next inputs arrive with reversed arrival times,
+    `c`'s earliest. The queue of parked streams then yields `c` first, and the
+    step runs all three in the arrival order of their inputs."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=4, scheduling_policy="priority"
+    )
+    streams = [open_stream(scheduler, req_id, 4, [EOS]) for req_id in "abc"]
+    for stream in streams:
+        assert stream.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert stream in scheduler.kv_holding_waiting
+    for req_id, arrival in zip("abc", (300.0, 200.0, 100.0)):
+        next_input = update(req_id, 2)
+        next_input.arrival_time = arrival
+        scheduler.add_request(next_input)
+
+    assert scheduler.kv_holding_waiting.peek_request() is streams[2]
+    output, _ = step(scheduler)
+    assert set(output.num_scheduled_tokens) == {"a", "b", "c"}
+    assert [request.request_id for request in scheduler.running] == ["c", "b", "a"]
+
+
+@pytest.mark.parametrize("opener", ["admit_stream", "opening_add"])
+def test_turn_first_inputs_behind_a_single_request_wait_under_paused_new(
+    monkeypatch, opener
+):
+    """Under `PAUSED_NEW` a step takes nothing from the waiting queue, so no
+    first input runs."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    _first_inputs_behind_a_single_request(scheduler, opener)
+    scheduler.set_pause_state(PauseState.PAUSED_NEW)
+
+    output, _ = step(scheduler)
+
+    assert not output.num_scheduled_tokens
+
+
+def test_turn_scan_stops_at_a_single_request_behind_the_last_first_input(
+    monkeypatch,
+):
+    """Under the priority policy `r` and the stream `s` hold both active
+    rows; `x`, `s`'s first input, `y` and `z` wait in that order. `s`'s
+    grammar is compiling, so its first input does not run
+    and the rows stay full; `z`'s grammar has compiled since `z` was last
+    visited, so a visit would set `z` waiting. Whether the step stops at `x`
+    or passes over it and stops at `y`, `y` stays in the waiting queue and is
+    not skipped, and `z` is not visited."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    scheduler.add_request(stream_input("r", 4, resumable=False))
+    step(scheduler)
+    admission = structured_stream_input("s", 0)
+    admission.priority = 1
+    assert scheduler.admit_stream(admission) is None
+    single = stream_input("y", 4, resumable=False)
+    unvisited = _single_with_grammar("z")
+    for priority, request in enumerate(
+        (stream_input("x", 4, resumable=False), single, unvisited)
+    ):
+        request.priority = 2 * priority
+        scheduler.add_request(request)
+    unvisited.structured_output_request.grammar = _ReadyGrammar()
+    first = update("s", 4)
+    first.sampling_params = admission.sampling_params
+    scheduler.add_request(first)
+    assert admission.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+    output, _ = step(scheduler)
+
+    assert output.num_scheduled_tokens == {"r": 1}
+    assert single in scheduler.waiting
+    assert single not in scheduler.deferred_waiting
+    assert unvisited.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+
+
+def test_turn_single_request_waiting_for_a_row_counts_as_waiting_not_skipped(
+    monkeypatch,
+):
+    """Whether the step passes over `x` or stops at it, `x` counts among the
+    waiting requests and not the skipped ones. The streams open with ADDs,
+    so that no admitted stream is skipped."""
+    scheduler = make_scheduler(
+        monkeypatch, max_num_seqs=2, scheduling_policy="priority"
+    )
+    single = _first_inputs_behind_a_single_request(scheduler, "opening_add")
+
+    step(scheduler)
+
+    stats = scheduler.make_stats()
+    assert single in scheduler.waiting
+    assert single not in scheduler.deferred_waiting
+    assert stats.num_skipped_waiting_reqs == 0
+    assert stats.num_waiting_reqs == len(scheduler.waiting)
+
+
 @pytest.mark.parametrize(
     "pause_state",
     [PauseState.UNPAUSED, PauseState.PAUSED_NEW],
@@ -770,8 +2079,105 @@ def test_rows_in_flight_of_a_freed_request_skip_a_request_reusing_its_id(
 # Per-request failure and terminal precedence
 
 
+def test_reported_failure_finishes_only_its_request_before_its_tokens_and_stop(
+    monkeypatch,
+):
+    scheduler = make_scheduler(monkeypatch)
+    failed = stream_input("failed", 4)
+    healthy = stream_input("healthy", 4)
+    scheduler.add_request(failed)
+    scheduler.add_request(healthy)
+
+    _, outputs = step(
+        scheduler,
+        {"failed": EOS, "healthy": TOKEN},
+        failed_req_ids={"failed"},
+    )
+
+    assert failed.status == RequestStatus.FINISHED_ERROR
+    assert list(failed.output_token_ids) == []
+    assert "failed" not in scheduler.requests
+    assert healthy.status == RequestStatus.RUNNING
+    assert list(healthy.output_token_ids) == [TOKEN]
+    emitted = {o.request_id: o for o in outputs[0].outputs}
+    assert emitted["failed"].finish_reason == FinishReason.ERROR
+    assert emitted["failed"].new_token_ids == []
+    assert emitted["healthy"].new_token_ids == [TOKEN]
+
+
 MODEL_FAILURE_MESSAGE = "The model could not advance the request's state"
 """The message of the `RequestError` a failed row carries."""
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["running", "parked"])
+def test_reported_failure_carries_a_model_failure_error(
+    monkeypatch, caplog_vllm, parked
+):
+    """The finished output carries a `model_failure` error that is not
+    retryable, so a client raises `GenerationError`, and core logs a warning
+    that names the request."""
+    scheduler = make_scheduler(monkeypatch)
+    if parked:
+        open_stream(scheduler, "stream-7", 4, [EOS])
+        scheduler.add_request(stream_input("other", 4))
+    else:
+        scheduler.add_request(stream_input("stream-7", 4))
+
+    _, outputs = step(scheduler, failed_req_ids={"stream-7"})
+
+    output = finished_output(outputs, "stream-7")
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.new_token_ids == []
+    assert output.error == RequestError(
+        code="model_failure", message=MODEL_FAILURE_MESSAGE, retryable=False
+    )
+    assert type(output.error.to_exception()) is GenerationError
+    assert [
+        r.getMessage()
+        for r in caplog_vllm.records
+        if r.levelno == logging.WARNING and "stream-7" in r.getMessage()
+    ] == ["Request stream-7: the model could not advance the request's state."]
+
+
+def test_reported_failure_finishes_parked_stream(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    parked = open_stream(scheduler, "parked", 4, [EOS])
+    scheduler.add_request(stream_input("running", 4))
+
+    step(scheduler, failed_req_ids={"parked"})
+
+    assert parked.status == RequestStatus.FINISHED_ERROR
+    assert "parked" not in scheduler.requests
+    assert scheduler.requests["running"].status == RequestStatus.RUNNING
+
+
+def test_abort_ahead_of_failure_report_fixes_aborted_outcome(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = stream_input("s", 4)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+
+    outputs = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["s"], sampled_token_ids=[[TOKEN]], failed_req_ids={"s"}
+        ),
+    )
+
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert not outputs.get(0) or not outputs[0].outputs
+
+
+def test_abort_after_failure_keeps_error_outcome(monkeypatch):
+    scheduler = make_scheduler(monkeypatch)
+    request = stream_input("s", 4)
+    scheduler.add_request(request)
+    step(scheduler, failed_req_ids={"s"})
+
+    scheduler.finish_requests("s", RequestStatus.FINISHED_ABORTED)
+
+    assert request.status == RequestStatus.FINISHED_ERROR
 
 
 # Configuration
@@ -791,3 +2197,50 @@ def test_nonzero_watermark_is_refused_for_a_state_model(monkeypatch, mode):
 
 
 # Ordinary models
+
+
+def test_nonzero_watermark_is_accepted_for_an_ordinary_model():
+    scheduler = create_scheduler(watermark=0.01)
+
+    assert scheduler.scheduler_config.watermark == 0.01
+
+
+@pytest.mark.parametrize("max_tokens", [1, 2])
+def test_ordinary_stream_parks_on_length_stop(max_tokens):
+    scheduler = create_scheduler()
+    request = open_stream(
+        scheduler, "s", 4, [TOKEN] * max_tokens, max_tokens=max_tokens
+    )
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.num_waiting_for_streaming_input == 1
+
+
+def test_ordinary_stream_folds_full_history():
+    scheduler = create_scheduler()
+    request = open_stream(scheduler, "s", 20, [TOKEN, EOS])
+
+    scheduler.add_request(stream_input("s", 10))
+
+    assert list(request.prompt_token_ids) == [0] * 20 + [TOKEN] + [0] * 10
+    assert request.num_computed_tokens == 21
+    assert len(request.block_hashes) == 1
+
+
+def test_ordinary_stream_parks_on_eos_at_max_model_len():
+    scheduler = create_scheduler(max_model_len=MAX_MODEL_LEN, block_size=BLOCK_SIZE)
+    request = open_stream(scheduler, "s", MAX_MODEL_LEN - 1, [EOS])
+
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+
+def test_ordinary_stream_closed_while_parked_is_aborted_without_output():
+    scheduler = create_scheduler()
+    request = open_stream(scheduler, "s", 4, [EOS])
+
+    scheduler.add_request(stream_input("s", 4, resumable=False))
+    _, outputs = step(scheduler)
+
+    assert request.status == RequestStatus.FINISHED_ABORTED
+    assert "s" not in scheduler.requests
+    assert not any(o.request_id == "s" for eco in outputs.values() for o in eco.outputs)

@@ -50,3 +50,10 @@ def test_same_structured_outputs_compares_the_constraint():
     assert not same_structured_outputs(
         StructuredOutputsParams(regex="a+"), StructuredOutputsParams(choice=["a"])
     )
+
+
+def test_same_structured_outputs_with_none():
+    params = StructuredOutputsParams(regex="a+")
+    assert same_structured_outputs(None, None)
+    assert not same_structured_outputs(None, params)
+    assert not same_structured_outputs(params, None)

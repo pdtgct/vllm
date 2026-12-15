@@ -19,6 +19,7 @@ from tests.v1.engine.utils import (
     MockEngineCore,
 )
 from vllm import PoolingParams
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
@@ -34,6 +35,7 @@ from vllm.outputs import (
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.v1.engine import (
+    FINISH_REASON_STRINGS,
     EngineCoreEvent,
     EngineCoreEventType,
     EngineCoreOutput,
@@ -1343,6 +1345,66 @@ def test_watermark_status_partitions_finished_requests(dummy_test_vectors):
     status = totals["vllm:watermark_requests_total"]
     assert status == {"watermarked": 4, "skipped": 1, "not_watermarked": 2}
     assert sum(status.values()) == totals["vllm:request_success_total"]["all"]
+
+
+def test_input_complete_counts_only_finished_requests_under_stop():
+    """A plain request of an input-driven model finishes with `INPUT_COMPLETE`
+    and counts as a success under "stop"; a stream's completion report finishes
+    no request."""
+    output_processor = OutputProcessor(
+        None,
+        collect_stats=True,
+        persistent_state=True,
+        persistent_state_stream_mode="input_driven",
+    )
+    for request_id, resumable in (("plain", False), ("stream", True)):
+        output_processor.add_request(
+            EngineCoreRequest(
+                request_id=request_id,
+                external_req_id=request_id,
+                prompt_token_ids=[1, 2],
+                mm_features=None,
+                sampling_params=SamplingParams(detokenize=False),
+                pooling_params=None,
+                arrival_time=0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+                resumable=resumable,
+            ),
+            None,
+        )
+    iteration_stats = IterationStats()
+
+    output_processor.process_outputs(
+        [
+            EngineCoreOutput(request_id, [3], finish_reason=FinishReason.INPUT_COMPLETE)
+            for request_id in ("plain", "stream")
+        ],
+        time.monotonic(),
+        iteration_stats,
+    )
+
+    assert [
+        (stats.request_id, stats.finish_reason)
+        for stats in iteration_stats.finished_requests
+    ] == [("plain", FinishReason.INPUT_COMPLETE)]
+    try:
+        PrometheusStatLogger(
+            VllmConfig(model_config=ModelConfig(model="facebook/opt-125m"))
+        ).record(scheduler_stats=None, iteration_stats=iteration_stats)
+        successes: dict[str, float] = {}
+        for metric in prometheus_client.REGISTRY.collect():
+            for sample in metric.samples:
+                if sample.name == "vllm:request_success_total":
+                    label = sample.labels["finished_reason"]
+                    successes[label] = successes.get(label, 0) + sample.value
+    finally:
+        unregister_vllm_metrics()
+
+    assert successes == {
+        reason: float(reason == "stop") for reason in FINISH_REASON_STRINGS
+    }
 
 
 @pytest.mark.parametrize("collect_stats", [True, False])

@@ -13,14 +13,15 @@ See https://github.com/vllm-project/vllm/issues/49224.
 import contextlib
 import gc
 import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
+import os
+import threading
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
-from tests.utils import create_new_process_for_each_test
+from tests.utils import call_in_spawned_process, create_new_process_for_each_test
 from vllm.compilation.counter import compilation_counter
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker import gpu_worker
@@ -28,6 +29,12 @@ from vllm.v1.worker.gpu import cudagraph_utils as cgu
 from vllm.v1.worker.gpu import model_runner as mrv2
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.config import (
+    StandaloneARSpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.speculator import (
+    StandaloneARSpeculator,
+)
 
 GLOBAL_POOL = "global-pool"
 THROWAWAY_POOL = "throwaway-pool"
@@ -483,8 +490,9 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
 
 
 # The model-state hooks through the real estimate and the real warmup. A
-# scenario is a model-state class and engine arguments for facebook/opt-125m
-# with dummy weights, under the default `cudagraph_mode` and with the
+# scenario is a model-state class, engine arguments for a real model with
+# dummy weights and environment variables: facebook/opt-125m under the
+# default `cudagraph_mode`, or SmolVLM-256M for encoder graphs, with the
 # extensible KV cache off so that the estimate runs. `_observe_opt` starts it
 # once, in a new process, with the real constructors, and returns plain data
 # that the tests below assert on.
@@ -578,11 +586,21 @@ class _RecordingModelState(DefaultModelState):
         return self.captures
 
     def capture_cudagraphs(self, *, graph_pool, stream, profile_only) -> None:
+        runner = _runner()
+        lora_manager = getattr(runner, "lora_manager", None)
         info = _record(
             "capture_cudagraphs",
             profile_only=profile_only,
             graphs_captured=compilation_counter.num_cudagraph_captured,
             stream_is_current=torch.cuda.current_stream(self.device) == stream,
+            dummy_loras=(
+                None if lora_manager is None else sorted(lora_manager.list_adapters())
+            ),
+            encoder_graphs_captured=(
+                self.supports_mm_inputs
+                and self.encoder_runner.cudagraph_manager is not None
+                and self.encoder_runner.cudagraph_manager.is_captured()
+            ),
         )
         # A fresh allocation: with the caching allocator emptied, the 64 MiB
         # cannot come out of memory that an earlier capture left reserved.
@@ -611,7 +629,15 @@ class _RecordingModelState(DefaultModelState):
         return super().dummy_sampler_run(sampler, hidden_states)
 
     def post_warmup(self) -> None:
-        _record("post_warmup")
+        from vllm.utils import gpu_sync_debug, jit_monitor
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        _record(
+            "post_warmup",
+            workspace_locked=current_workspace_manager().is_locked(),
+            jit_monitor_active=jit_monitor.is_active(),
+            sync_check_enabled=gpu_sync_debug._sync_check_enabled,
+        )
         # The worker resets the seed after this hook, so the hook may change
         # the global random state.
         torch.manual_seed(_POST_WARMUP_SEED)
@@ -633,6 +659,12 @@ class _CapturingModelState(_RecordingModelState):
     captures = True
 
 
+class _InnerCaptureFailsModelState(_CapturingModelState):
+    """Its inner graphs, captured with the decoder's, fail."""
+
+    fails = frozenset({"capture_inner_cudagraphs"})
+
+
 class _InnerCaptureAndReleaseFailModelState(_CapturingModelState):
     fails = frozenset({"capture_inner_cudagraphs", "clear_cudagraphs"})
 
@@ -641,6 +673,14 @@ class _ExecutionMemoryModelState(_CapturingModelState):
     """It keeps 1 GiB of execution memory."""
 
     execution_bytes = 1024 * MiB
+
+
+class _ExecutionMemoryFailsModelState(_ExecutionMemoryModelState):
+    fails = frozenset({"prepare_execution_memory"})
+
+
+class _PostWarmupFailsModelState(_CapturingModelState):
+    fails = frozenset({"post_warmup"})
 
 
 class _RecordingRunner(mrv2.GPUModelRunner):
@@ -663,7 +703,9 @@ class _RecordingRunner(mrv2.GPUModelRunner):
 
 
 class _RecordingWorker(gpu_worker.Worker):
-    """The standard worker with a recording runner."""
+    """The standard worker with a recording runner. It records each heap
+    freeze of its warmup and each time it reaches the JIT monitor's
+    activation; the worker's own work is unchanged."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -672,27 +714,126 @@ class _RecordingWorker(gpu_worker.Worker):
     def _make_model_runner(self) -> mrv2.GPUModelRunner:
         return _RecordingRunner(self.vllm_config, self.device)
 
+    def compile_or_warm_up_model(self):
+        # The worker module's own binding is replaced, so the freezes of other
+        # modules are not recorded.
+        freeze = gpu_worker.freeze_gc_heap
+
+        def recorded_freeze() -> None:
+            _record("worker_gc_freeze")
+            freeze()
+
+        gpu_worker.freeze_gc_heap = recorded_freeze
+        try:
+            return super().compile_or_warm_up_model()
+        finally:
+            gpu_worker.freeze_gc_heap = freeze
+
+    def _maybe_activate_jit_monitor(self) -> None:
+        from vllm.utils import jit_monitor
+
+        super()._maybe_activate_jit_monitor()
+        _record("worker_jit_monitor", active=jit_monitor.is_active())
+
+
+class _RecordingSpeculator(StandaloneARSpeculator):
+    """The draft-model speculator; it records when its capture is done."""
+
+    def capture(self) -> None:
+        super().capture()
+        _record("speculator_capture")
+
+
+class _RecordingSpeculatorConfig(StandaloneARSpeculatorConfig):
+    speculator_class = f"{__name__}.{_RecordingSpeculator.__qualname__}"
+
+
+class _OwnCaptureRunner(mrv2.GPUModelRunner):
+    """Replaces capture and its predicate without calling `GPUModelRunner`'s,
+    as the encoder-only runner does."""
+
+    def needs_cudagraph_capture(self) -> bool:
+        return False
+
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        return 0
+
+
+class _OwnCaptureRunnerWorker(_RecordingWorker):
+    def _make_model_runner(self) -> mrv2.GPUModelRunner:
+        return _OwnCaptureRunner(self.vllm_config, self.device)
+
 
 _OPT = dict(
     model="facebook/opt-125m",
     base="vllm.model_executor.models.opt.OPTForCausalLM",
     max_model_len=64,
 )
+# A small model whose vision encoder supports CUDA graphs. `cudagraph_mode`
+# is NONE, so the encoder graphs are the runner's only ones.
+_SMOLVLM = dict(
+    model="HuggingFaceTB/SmolVLM-256M-Instruct",
+    base="vllm.model_executor.models.idefics3.Idefics3ForConditionalGeneration",
+    max_model_len=4096,
+    limit_mm_per_prompt={"image": 1},
+    compilation_config={
+        "cudagraph_mode": "NONE",
+        "cudagraph_mm_encoder": True,
+        "encoder_cudagraph_token_budgets": [4096],
+    },
+)
 
 
-def _opt(state: type[DefaultModelState], *, start: str = "estimate", **engine_args):
-    return dict(state=state, start=start, engine_args={**_OPT, **engine_args})
+def _opt(
+    state: type[DefaultModelState],
+    *,
+    start: str = "estimate",
+    env: dict[str, str] | None = None,
+    **engine_args,
+):
+    return dict(
+        state=state, start=start, env=env or {}, engine_args={**_OPT, **engine_args}
+    )
 
 
 _OPT_SCENARIOS = {
     "default-predicate": _opt(_RecordingModelState),
+    "own-capture-runner": _opt(
+        _CapturingModelState,
+        worker_cls=f"{__name__}.{_OwnCaptureRunnerWorker.__qualname__}",
+    ),
     "capturing": _opt(_CapturingModelState),
+    "capturing-lora": _opt(
+        _CapturingModelState, enable_lora=True, max_loras=1, max_lora_rank=8
+    ),
+    # A draft model that speculates for the target, through a registered
+    # speculative method whose speculator records its capture.
+    "capturing-speculator": _opt(
+        _CapturingModelState,
+        speculative_config={
+            "method": "recording_draft_model",
+            "model": "facebook/opt-125m",
+            "num_speculative_tokens": 2,
+        },
+    ),
+    "inner-capture-fails": _opt(_InnerCaptureFailsModelState),
     "inner-capture-and-release-fail": _opt(_InnerCaptureAndReleaseFailModelState),
     "capturing-start": _opt(_CapturingModelState, start="engine"),
+    "capturing-sync-check-start": _opt(
+        _CapturingModelState, start="engine", env={"VLLM_GPU_SYNC_CHECK": "warn"}
+    ),
+    "eager-start": _opt(_CapturingModelState, start="engine", enforce_eager=True),
     "execution": _opt(_ExecutionMemoryModelState),
     "execution-fixed": _opt(
         _ExecutionMemoryModelState, kv_cache_memory_bytes=256 * MiB
     ),
+    "execution-fails": _opt(_ExecutionMemoryFailsModelState),
+    "post-warmup-fails-start": _opt(_PostWarmupFailsModelState, start="engine"),
+    "pooling-start": _opt(
+        _RecordingModelState, start="engine", runner="pooling", convert="embed"
+    ),
+    "encoder-default-predicate": _opt(_RecordingModelState, **_SMOLVLM),
+    "encoder-capturing": _opt(_CapturingModelState, **_SMOLVLM),
 }
 
 
@@ -707,8 +848,18 @@ def _observe_opt(name: str) -> dict:
     from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
     from vllm.v1.engine.core import EngineCore
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+        register_speculative_method,
+    )
 
     scenario = _OPT_SCENARIOS[name]
+    # A new process, so the variables reach every later reader of
+    # `vllm.envs`. `gpu_sync_debug` read its mode at import, before this.
+    os.environ.update(scenario["env"])
+    if "VLLM_GPU_SYNC_CHECK" in scenario["env"]:
+        from vllm.utils import gpu_sync_debug
+
+        gpu_sync_debug._SYNC_CHECK_MODE = scenario["env"]["VLLM_GPU_SYNC_CHECK"]
     model_state_cls = scenario["state"]
     engine_args = {
         "worker_cls": f"{__name__}.{_RecordingWorker.__qualname__}",
@@ -721,6 +872,7 @@ def _observe_opt(name: str) -> dict:
             return model_state_cls
 
     ModelRegistry.register_model("RecordingModel", RecordingModel)
+    register_speculative_method("recording_draft_model", _RecordingSpeculatorConfig)
     config = EngineArgs(
         hf_overrides={"architectures": ["RecordingModel"]},
         load_format="dummy",
@@ -756,6 +908,8 @@ def _observe_opt(name: str) -> dict:
     logging.getLogger("vllm").addHandler(handler)
 
     if scenario["start"] == "engine":
+        from vllm.utils import gpu_sync_debug, jit_monitor
+
         try:
             core = EngineCore(
                 vllm_config=config, executor_class=UniProcExecutor, collect_stats=False
@@ -768,6 +922,8 @@ def _observe_opt(name: str) -> dict:
         runner = _runner()
         seen["after_startup"] = dict(
             initial_seed=torch.initial_seed(),
+            jit_monitor_active=jit_monitor.is_active(),
+            sync_check_enabled=gpu_sync_debug._sync_check_enabled,
             runner_needs_capture=runner.needs_cudagraph_capture(),
         )
         core.shutdown()
@@ -798,9 +954,16 @@ def _observe_opt(name: str) -> dict:
                 seen["error"] = failure(error)
             worker = executor.driver_worker.worker
             runner = worker.model_runner
+            lora_manager = getattr(runner, "lora_manager", None)
             seen["after_estimate"] = dict(
                 estimate=getattr(worker, "cudagraph_memory_estimate", None),
+                own_capture_runner=isinstance(runner, _OwnCaptureRunner),
                 runner_needs_capture=runner.needs_cudagraph_capture(),
+                loras=(
+                    None
+                    if lora_manager is None
+                    else sorted(lora_manager.list_adapters())
+                ),
                 allocator_settings=_allocator_settings(),
                 **{
                     name: getattr(worker, name, None)
@@ -833,24 +996,21 @@ def _observe_opt(name: str) -> dict:
 @pytest.fixture(scope="module")
 def opt_started():
     """Returns what `_observe_opt` saw of a scenario. Each scenario starts
-    once per module, in a new spawned process; a start that failed is not
-    repeated, and every test of its scenario fails with its error."""
-    observed: dict[str, dict | Exception] = {}
+    once per module, in a new process; a start that failed or timed out is
+    not repeated, and every test of its scenario fails with its error."""
+    observed: dict[str, dict | RuntimeError] = {}
 
     def start(name: str) -> dict:
         if name not in observed:
-            with ProcessPoolExecutor(
-                max_workers=1, mp_context=multiprocessing.get_context("spawn")
-            ) as pool:
-                try:
-                    observed[name] = pool.submit(_observe_opt, name).result(
-                        timeout=START_TIMEOUT
-                    )
-                except Exception as error:
-                    observed[name] = error
+            try:
+                observed[name] = call_in_spawned_process(
+                    _observe_opt, name, timeout=START_TIMEOUT
+                )
+            except RuntimeError as error:
+                observed[name] = error
         seen = observed[name]
-        if isinstance(seen, Exception):
-            raise RuntimeError(f"scenario {name!r} did not start") from seen
+        if isinstance(seen, RuntimeError):
+            raise RuntimeError(f"scenario {name!r} did not start: {seen}")
         return seen
 
     return start
@@ -862,6 +1022,39 @@ def _hooks(seen: dict) -> list[str]:
 
 def _infos(seen: dict, hook: str) -> list[dict]:
     return [info for called, info in seen["calls"] if called == hook]
+
+
+# `call_in_spawned_process`, which the scenarios above start through.
+
+
+def _double(value: int) -> int:
+    return 2 * value
+
+
+def _refuse(value: int) -> int:
+    raise ValueError(f"refused {value}")
+
+
+def _never_return(value: int) -> int:
+    threading.Event().wait()
+    return value
+
+
+def test_call_in_spawned_process_returns_the_result():
+    assert call_in_spawned_process(_double, 21, timeout=START_TIMEOUT) == 42
+
+
+def test_call_in_spawned_process_raises_with_the_child_traceback():
+    with pytest.raises(RuntimeError, match="ValueError: refused 3"):
+        call_in_spawned_process(_refuse, 3, timeout=START_TIMEOUT)
+
+
+def test_call_in_spawned_process_ends_a_call_that_does_not_finish():
+    """A call that outlasts its timeout raises, and its process is gone when
+    the helper returns."""
+    with pytest.raises(RuntimeError, match="did not finish within 1 s"):
+        call_in_spawned_process(_never_return, 0, timeout=1)
+    assert multiprocessing.active_children() == []
 
 
 _GRAPH_HOOKS = {"capture_cudagraphs", "clear_cudagraphs"}
@@ -886,23 +1079,33 @@ def test_estimate_calls_no_capture_hook_with_the_default_predicate(opt_started):
 
 
 @_NEEDS_DEVICE
+def test_estimate_calls_no_capture_hook_for_a_runner_with_its_own_capture(
+    opt_started,
+):
+    """For a runner that replaces `capture_model` and
+    `needs_cudagraph_capture`, and whose predicate returns `False`, the
+    estimate allocates its temporary KV cache, captures nothing and tears
+    down. No graph-capture hook is called, although the model state's
+    predicate would return `True`."""
+    seen = opt_started("own-capture-runner")
+    assert seen["cudagraph_mode"] != "NONE" and not seen["extensible_kv_cache"]
+    assert seen["after_estimate"]["own_capture_runner"] is True
+    assert seen["after_estimate"]["estimate"] == 0
+    assert "initialize_kv_cache" in _hooks(seen)
+    assert not (_GRAPH_HOOKS | {"needs_cudagraph_capture"}) & set(_hooks(seen))
+
+
+@_NEEDS_DEVICE
 def test_estimate_captures_model_state_graphs_after_the_decoder_graphs(opt_started):
     """With decoder graphs to capture, `capture_model` calls
     `capture_cudagraphs` once, with `profile_only=True`, after the decoder
-    graphs and the model state's inner graphs, on the stream of the runner's
-    `graph_capture` context. The estimate's teardown then calls
-    `clear_cudagraphs` once, while the temporary KV cache still exists."""
+    graphs and the model state's inner graphs."""
     seen = opt_started("capturing")
     (capture,) = _infos(seen, "capture_cudagraphs")
     assert capture["profile_only"] is True
     assert capture["graphs_captured"] > 0
-    assert capture["stream_is_current"] is True
     hooks = _hooks(seen)
     assert hooks.index("capture_inner_cudagraphs") < hooks.index("capture_cudagraphs")
-    assert hooks.count("clear_cudagraphs") == 1
-    assert hooks.index("capture_cudagraphs") < hooks.index("clear_cudagraphs")
-    (clear,) = _infos(seen, "clear_cudagraphs")
-    assert clear["kv_cache_exists"] is True
 
 
 @_NEEDS_DEVICE
@@ -923,6 +1126,86 @@ def test_capture_result_includes_what_the_model_state_call_added(opt_started):
 
 
 @_NEEDS_DEVICE
+def test_capture_call_follows_the_speculator_graphs(opt_started):
+    """With a draft-model speculator, `capture_model` calls
+    `capture_cudagraphs` after the speculator's capture has completed."""
+    hooks = _hooks(opt_started("capturing-speculator"))
+    assert hooks.count("speculator_capture") == 1
+    assert hooks.count("capture_cudagraphs") == 1
+    assert hooks.index("speculator_capture") < hooks.index("capture_cudagraphs")
+
+
+@_NEEDS_DEVICE
+def test_encoder_graphs_alone_make_the_runner_capture(opt_started):
+    """Under `cudagraph_mode` NONE, a model state with encoder graphs and the
+    default predicate makes the runner report graphs to capture: the estimate
+    allocates its temporary KV cache and captures, and calls no graph hook of
+    the model state."""
+    seen = opt_started("encoder-default-predicate")
+    assert seen["cudagraph_mode"] == "NONE"
+    assert seen["after_estimate"]["runner_needs_capture"] is True
+    assert seen["after_estimate"]["estimate"] > 0
+    assert "initialize_kv_cache" in _hooks(seen)
+    assert not _GRAPH_HOOKS & set(_hooks(seen))
+
+
+@_NEEDS_DEVICE
+def test_capture_call_follows_the_encoder_graphs(opt_started):
+    """`capture_model` calls `capture_cudagraphs` once the encoder graphs are
+    captured, also when no decoder graph is captured."""
+    seen = opt_started("encoder-capturing")
+    assert seen["cudagraph_mode"] == "NONE"
+    (capture,) = _infos(seen, "capture_cudagraphs")
+    assert capture["encoder_graphs_captured"] is True
+    assert "capture_inner_cudagraphs" not in _hooks(seen)
+
+
+@_NEEDS_DEVICE
+def test_capture_call_runs_on_the_stream_it_is_given(opt_started):
+    """The capture call runs with the stream of the runner's `graph_capture`
+    context as the current stream, and the estimate completes."""
+    seen = opt_started("capturing")
+    assert seen["error"] is None
+    (capture,) = _infos(seen, "capture_cudagraphs")
+    assert capture["stream_is_current"] is True
+
+
+@_NEEDS_DEVICE
+def test_estimate_clears_the_profiling_capture_once(opt_started):
+    """The estimate's teardown calls `clear_cudagraphs` once, after the
+    capture and while the temporary KV cache still exists."""
+    seen = opt_started("capturing")
+    hooks = _hooks(seen)
+    assert hooks.count("clear_cudagraphs") == 1
+    assert hooks.index("capture_cudagraphs") < hooks.index("clear_cudagraphs")
+    (clear,) = _infos(seen, "clear_cudagraphs")
+    assert clear["kv_cache_exists"] is True
+
+
+@_NEEDS_DEVICE
+def test_capture_call_is_inside_the_dummy_lora_scope(opt_started):
+    """With LoRA enabled, the dummy LoRA of the capture is loaded while
+    `capture_cudagraphs` runs and removed when `capture_model` returns."""
+    seen = opt_started("capturing-lora")
+    (capture,) = _infos(seen, "capture_cudagraphs")
+    assert capture["dummy_loras"] == [1]
+    assert seen["after_estimate"]["loras"] == []
+
+
+@_NEEDS_DEVICE
+def test_estimate_clears_when_the_capture_call_was_not_reached(opt_started):
+    """When the runner's own capture raises before `capture_cudagraphs` is
+    reached, here in the model state's inner graphs, that exception fails the
+    estimate and the teardown still calls `clear_cudagraphs` once."""
+    seen = opt_started("inner-capture-fails")
+    assert (seen["error"]["type"], seen["error"]["raised"]) == ("_HookError", 0)
+    hooks = _hooks(seen)
+    assert "capture_cudagraphs" not in hooks
+    assert hooks.count("clear_cudagraphs") == 1
+    assert hooks.index("capture_inner_cudagraphs") < hooks.index("clear_cudagraphs")
+
+
+@_NEEDS_DEVICE
 def test_runner_capture_failure_outranks_a_failed_release(opt_started):
     """When the runner's own capture raised and `clear_cudagraphs` then
     raises too, the capture's exception is the one that propagates, and the
@@ -937,9 +1220,7 @@ def test_runner_capture_failure_outranks_a_failed_release(opt_started):
 def test_start_captures_then_calls_post_warmup_once(opt_started):
     """A model state that captures gets, in the worker's warmup, one
     `profile_only=False` capture, then the sampler warmup, then `post_warmup`
-    once. `post_warmup` seeds torch's generator with a value of its own;
-    after startup the generator's seed is the configured one, so the worker
-    reset the seed after the hook."""
+    once, with the workspace locked."""
     seen = opt_started("capturing-start")
     startup = seen["calls"][: seen["startup_calls"]]
     hooks = [hook for hook, _ in startup]
@@ -949,23 +1230,49 @@ def test_start_captures_then_calls_post_warmup_once(opt_started):
         if hook == "capture_cudagraphs" and not info["profile_only"]
     ]
     assert len(serving) == 1
-    assert _hooks(seen).count("post_warmup") == 1
+    assert hooks.count("post_warmup") == 1
     last_sampler_warmup = len(hooks) - 1 - hooks[::-1].index("dummy_sampler_run")
     assert serving[0] < last_sampler_warmup < hooks.index("post_warmup")
-    assert seen["seed"] != _POST_WARMUP_SEED
-    assert seen["after_startup"]["initial_seed"] == seen["seed"]
+    assert _infos(seen, "post_warmup")[0]["workspace_locked"] is True
+
+
+@_NEEDS_DEVICE
+def test_shutdown_calls_the_hook_once(opt_started):
+    """Shutting the engine down calls `shutdown` once on the model state,
+    after startup."""
+    seen = opt_started("capturing-start")
+    assert _hooks(seen)[seen["startup_calls"] :].count("shutdown") == 1
+    assert _hooks(seen)[: seen["startup_calls"]].count("shutdown") == 0
+
+
+@_NEEDS_DEVICE
+def test_pooling_start_calls_post_warmup_once(opt_started):
+    """A pooling model's warmup, which warms no sampler up, still calls
+    `post_warmup` once."""
+    seen = opt_started("pooling-start")
+    hooks = _hooks(seen)
+    assert "dummy_sampler_run" not in hooks
+    assert hooks[: seen["startup_calls"]].count("post_warmup") == 1
+
+
+@_NEEDS_DEVICE
+def test_pooling_shutdown_calls_the_hook_once(opt_started):
+    """Shutting a pooling engine down calls `shutdown` once on its model
+    state."""
+    assert _hooks(opt_started("pooling-start")).count("shutdown") == 1
 
 
 # Execution memory: `prepare_execution_memory` and the profiled budget.
 
 
 @_NEEDS_DEVICE
-@pytest.mark.parametrize("scenario", ["execution-fixed"])
+@pytest.mark.parametrize("scenario", ["execution", "execution-fixed"])
 def test_execution_memory_is_prepared_once_before_the_profiling_pass(
     opt_started, scenario
 ):
-    """With a fixed KV cache budget, `prepare_execution_memory` runs once,
-    before the profiling forward pass and before any KV cache exists."""
+    """`prepare_execution_memory` runs once, before the profiling forward
+    pass and before any KV cache exists, whether the KV cache budget is
+    profiled or fixed."""
     seen = opt_started(scenario)
     assert seen["error"] is None
     hooks = _hooks(seen)
@@ -1015,6 +1322,83 @@ def test_execution_memory_is_counted_once_in_the_profiled_budget(opt_started):
         - after["peak_activation_memory"]
     )
     assert abs(after["available_kv_cache_memory_bytes"] - budget) < 1
+
+
+@_NEEDS_DEVICE
+def test_execution_memory_failure_fails_the_estimate(opt_started):
+    """The exception that `prepare_execution_memory` raised is the one that
+    fails memory profiling, before the model runs."""
+    seen = opt_started("execution-fails")
+    assert (seen["error"]["type"], seen["error"]["raised"]) == ("_HookError", 0)
+    assert "profiling_forward" not in _hooks(seen)
+
+
+# Eager mode: no capture hook, every other hook.
+
+
+@_NEEDS_DEVICE
+def test_eager_mode_runs_the_other_hooks_but_no_capture(opt_started):
+    """With `enforce_eager`, a model state that would capture is never asked
+    whether it captures and gets neither `capture_cudagraphs` nor
+    `clear_cudagraphs`; it still gets `prepare_execution_memory`,
+    `post_warmup` and `shutdown`, once each."""
+    seen = opt_started("eager-start")
+    assert seen["error"] is None
+    hooks = _hooks(seen)
+    assert not (_GRAPH_HOOKS | {"needs_cudagraph_capture"}) & set(hooks)
+    assert seen["after_startup"]["runner_needs_capture"] is False
+    for hook in ("prepare_execution_memory", "post_warmup", "shutdown"):
+        assert hooks.count(hook) == 1, hook
+
+
+# `post_warmup`: its place in the worker's warmup.
+
+
+@_NEEDS_DEVICE
+def test_post_warmup_precedes_the_seed_reset(opt_started):
+    """The model state's `post_warmup` seeds torch's generator with a value
+    of its own; after startup the generator's seed is the configured one, so
+    the worker reset the seed after the hook."""
+    seen = opt_started("capturing-start")
+    assert _hooks(seen).count("post_warmup") == 1
+    assert seen["seed"] != _POST_WARMUP_SEED
+    assert seen["after_startup"]["initial_seed"] == seen["seed"]
+
+
+@_NEEDS_DEVICE
+def test_post_warmup_precedes_jit_monitoring_and_gc_freezing(opt_started):
+    """The worker's warmup activates the JIT monitor once and freezes the
+    heap once, in that order, both after `post_warmup`; JIT monitoring is
+    off when the hook runs."""
+    seen = opt_started("capturing-start")
+    hooks = _hooks(seen)[: seen["startup_calls"]]
+    (hook, monitor, freeze) = (
+        hooks.index(name)
+        for name in ("post_warmup", "worker_jit_monitor", "worker_gc_freeze")
+    )
+    assert hook < monitor < freeze
+    assert hooks.count("worker_jit_monitor") == hooks.count("worker_gc_freeze") == 1
+    assert _infos(seen, "post_warmup")[0]["jit_monitor_active"] is False
+    assert _infos(seen, "worker_jit_monitor")[0]["active"] is True
+
+
+@_NEEDS_DEVICE
+def test_post_warmup_precedes_the_gpu_sync_check(opt_started):
+    """With `VLLM_GPU_SYNC_CHECK` set, the sync-check gate is off when
+    `post_warmup` runs and on after startup."""
+    seen = opt_started("capturing-sync-check-start")
+    (hook,) = _infos(seen, "post_warmup")
+    assert hook["sync_check_enabled"] is False
+    assert seen["after_startup"]["sync_check_enabled"] is True
+
+
+@_NEEDS_DEVICE
+def test_post_warmup_failure_fails_startup(opt_started):
+    """The exception that `post_warmup` raised is the one that fails
+    startup."""
+    error = opt_started("post-warmup-fails-start")["error"]
+    assert error["raised"] == 0
+    assert "post_warmup failed" in error["message"]
 
 
 # `shutdown`: before the runner releases the KV cache.

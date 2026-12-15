@@ -14,15 +14,18 @@ import websockets
 from fastapi import FastAPI
 
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
+from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.interfaces import (
     SupportsPersistentState,
     SupportsRealtime,
 )
-from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.model_executor.models.voxtral_realtime import VoxtralRealtimeGeneration
+from vllm.outputs import CompletionOutput, RequestError, RequestOutput
 from vllm.sampling_params import SamplingParams
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
@@ -50,6 +53,14 @@ class _InputDrivenNoFeedbackRealtimeModel(_InputDrivenRealtimeModel):
     """An input-driven realtime model that turns output feedback off."""
 
     realtime_feeds_output_tokens = False
+
+
+class _RealtimeModelWithoutFeedAttribute:
+    """A realtime model class that does not subclass `SupportsRealtime` and so
+    has no `realtime_feeds_output_tokens`."""
+
+    supports_realtime = True
+    realtime_max_tokens = 1
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):
@@ -194,6 +205,44 @@ def test_realtime_route_feeds_each_output_token_ids_by_default():
     assert session.fed_token_ids == [[5, 6], [7]]
 
 
+@pytest.mark.parametrize("model_cls", [_RealtimeModel, _NoFeedbackRealtimeModel])
+def test_realtime_route_passes_realtime_max_tokens_as_max_tokens(model_cls):
+    """The route passes `realtime_max_tokens` as `max_tokens`, also with
+    feedback off."""
+    session = _run_session(model_cls, [[5]])
+
+    assert session.sampling_params.max_tokens == model_cls.realtime_max_tokens
+
+
+def test_realtime_route_serves_an_input_driven_model_that_leaves_feedback_on():
+    """The route refuses no session for the attribute's value; it follows the
+    attribute, whatever stream mode the model declares."""
+    session = _run_session(_InputDrivenRealtimeModel, [[5]])
+
+    assert session.fed_token_ids == [[5]]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+def test_voxtral_realtime_keeps_feeding_token_ids_with_one_token_turns():
+    """Voxtral's realtime model keeps the default: the route feeds each
+    output's token ids back and requests one token per turn."""
+    assert VoxtralRealtimeGeneration.realtime_feeds_output_tokens is True
+
+    session = _run_session(VoxtralRealtimeGeneration, [[5], [7]])
+
+    assert session.sampling_params.max_tokens == 1
+    assert session.fed_token_ids == [[5], [7]]
+
+
+def test_realtime_route_feeds_token_ids_for_a_model_class_without_the_attribute():
+    """The route reads `realtime_feeds_output_tokens` with a true default, so a
+    model class without the attribute keeps the feed."""
+    session = _run_session(_RealtimeModelWithoutFeedAttribute, [[5], [7]])
+
+    assert session.fed_token_ids == [[5], [7]]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
 def _deltas(session: _Session) -> list[str]:
     return [
         event["delta"]
@@ -227,6 +276,36 @@ def test_realtime_route_sends_the_delta_of_a_finishing_output_without_tokens():
 
     assert _deltas(session) == ["a", ""]
     assert session.events[-1]["type"] == "transcription.done"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestError(
+            code="model_failure",
+            message="model could not advance the request's state",
+        ).to_exception(),
+        RequestError(
+            code="row_bound_exceeded", message="row output bound exceeded"
+        ).to_exception(),
+        VLLMValidationError(
+            "temperature is not supported for this model", parameter="temperature"
+        ),
+    ],
+    ids=["model_failure", "row_bound_exceeded", "refused_input"],
+)
+def test_realtime_route_ends_a_failed_input_driven_stream_with_one_error(failure):
+    """When `generate` raises for an input-driven stream, the route sends one
+    `error` event with code `processing_error` and the exception's sanitized
+    text, after the deltas already sent, and no `transcription.done`."""
+    session = _run_session(_InputDrivenNoFeedbackRealtimeModel, [[5]], failure)
+
+    assert [event["type"] for event in session.events] == [
+        "transcription.delta",
+        "error",
+    ]
+    assert session.events[-1]["code"] == "processing_error"
+    assert session.events[-1]["error"] == sanitize_message(str(failure))
 
 
 async def receive_event(ws, timeout: float = 60.0) -> dict:

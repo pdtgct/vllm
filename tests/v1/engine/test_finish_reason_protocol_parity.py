@@ -87,3 +87,13 @@ def test_rust_mirror_and_fixture_copy_python_finish_reason():
 
     assert _rust_mirror_members(RUST_MIRROR.read_text()) == python
     assert _fixture_members(RUST_FIXTURE.read_text()) == python
+
+
+def test_rust_mirror_and_fixture_hold_input_complete():
+    """A Rust client decodes a completion report only once its copies hold the
+    member."""
+    mirror = _rust_mirror_members(RUST_MIRROR.read_text())
+    fixture = _fixture_members(RUST_FIXTURE.read_text())
+
+    assert mirror.get("INPUT_COMPLETE") == INPUT_COMPLETE
+    assert fixture.get("INPUT_COMPLETE") == INPUT_COMPLETE

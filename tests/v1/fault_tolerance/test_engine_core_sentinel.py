@@ -7,8 +7,10 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from tests.v1.core.test_persistent_state_scheduler import make_scheduler
-from tests.v1.core.utils import create_requests
+from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import ParallelConfig
 from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
@@ -128,3 +130,47 @@ def test_recovery_discards_the_rows_in_flight_of_a_freed_state_request(
     )
     [output] = outputs[0].outputs
     assert (output.request_id, output.new_token_ids) == ("r", [7])
+
+
+@pytest.mark.parametrize(
+    ("policy", "aborted_before_fault"),
+    [("fail", False), ("fail", True), ("recompute", True)],
+)
+def test_recovery_discards_in_flight_rows_of_a_request_a_connector_holds(
+    monkeypatch, policy, aborted_before_fault
+):
+    """Recovery discards the steps in flight, so a finished request whose
+    blocks a KV connector still holds waits for none of their rows: its later
+    free records none, and a request that reuses its id gets its own output."""
+    scheduler = create_scheduler(async_scheduling=True, use_kv_connector=True)
+    monkeypatch.setattr(
+        scheduler.connector, "request_finished", lambda request, block_ids: (True, None)
+    )
+    (old,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(old)
+    in_flight = [scheduler.schedule(), scheduler.schedule()]
+    assert all("r" in output.num_scheduled_tokens for output in in_flight)
+    if aborted_before_fault:
+        scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+    sent = KVConnectorOutput(finished_sending={"r"})
+    sentinel = _recovering_sentinel(
+        scheduler, policy, deque([(_done_future(_model_output(sent)), None, None)])
+    )
+
+    sentinel.on_fault(RuntimeError("step failed"))
+    assert old.status == RequestStatus.FINISHED_ABORTED
+    if policy == "recompute":
+        assert (old.num_in_flight_tokens, old.num_stale_output_tokens) == (0, 0)
+    sentinel._drain_batch_queue()
+    assert "r" not in scheduler.requests
+    assert not scheduler.freed_in_flight_tokens
+
+    (new,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(new)
+    step = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        step, ModelRunnerOutput(req_ids=["r"], sampled_token_ids=[[7]])
+    )
+    [output] = outputs[0].outputs
+    assert (output.request_id, output.new_token_ids) == ("r", [7])
+    assert new.num_in_flight_tokens == 0

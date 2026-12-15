@@ -86,6 +86,7 @@ EARLY_ALLOWANCE = 8 * SLACK
 ends: the first turns fill the detokenizer tail and vary the input and output
 lengths, each a few hundred bytes at most."""
 MAX_INPUT = 24
+MAX_OUTPUT = 8
 MAX_PENDING = 8
 """The default `max_pending_stream_inputs`: the inputs pending, and the turns
 undelivered, that the credits allow."""
@@ -93,6 +94,10 @@ undelivered, that the credits allow."""
 
 def _input_len(turn: int) -> int:
     return 1 + turn * 7 % MAX_INPUT
+
+
+def _output_len(turn: int) -> int:
+    return 1 + turn * 3 % MAX_OUTPUT
 
 
 def _check_bounded(sizes: dict[str, list[int]]) -> None:
