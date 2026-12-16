@@ -473,6 +473,12 @@ _STREAM_ERRORS: dict[str, tuple[dict, int, str | None, list[str]]] = {
         None,
         ["hello", " world"],
     ),
+    "max_model_len": (
+        {"terminal_reason": "length"},
+        422,
+        None,
+        ["hello", " world"],
+    ),
     "refused_input": (
         {"failure": VLLMValidationError("not supported", parameter="temperature")},
         400,
@@ -529,7 +535,7 @@ def test_file_error_answers_with_its_status_and_no_transcript(
     serving_cls, case, monkeypatch
 ):
     """Without `stream`, an exception that ends the file's stream, or an
-    `"error"` finish, answers before any header with the exception's HTTP
+    `"error"` or `"length"` finish, answers before any header with the exception's HTTP
     status and `param`, and with no transcript."""
     engine_kwargs, status, param, _ = _STREAM_ERRORS[case]
     engine = _InputDrivenEngine(["hello", " world"], **engine_kwargs)
@@ -543,6 +549,21 @@ def test_file_error_answers_with_its_status_and_no_transcript(
     assert "text" not in body
     assert body["error"]["code"] == status
     assert body["error"]["param"] == param
+
+
+def test_file_past_max_model_len_names_the_limit(monkeypatch):
+    """`max_completion_tokens` does not limit a stream, so even a request that
+    sets it did not ask for a truncated transcript."""
+    engine = _InputDrivenEngine(["hello", " world"], terminal_reason="length")
+    serving = _input_driven_serving(engine)
+    _preprocess_into_chunks(serving, monkeypatch)
+
+    response = _post(serving, max_completion_tokens="1")
+
+    assert response.status_code == 422
+    message = response.json()["error"]["message"]
+    assert "max_model_len (8192)" in message
+    assert "shorter audio" in message
 
 
 @pytest.mark.parametrize("response_format", ["json", "diarized_json"])

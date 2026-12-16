@@ -96,6 +96,7 @@ The routes answer status 400 to `use_beam_search`, and to `response_format="verb
 | ----- | ------------------------- | ---------------------- |
 | The file cannot be decoded, the model refuses the request while it builds a prompt that the route renders before it opens the stream, or `generate` refuses a parameter | Status 400 | Status 400 |
 | The engine is paused, or the active-request limit is reached | Status 503 | Status 503 |
+| An audio chunk would take the stream past `max_model_len` | Status 422, with a message that names `max_model_len`. The response carries no transcript. Shorter audio avoids the error. | Status 200. After the chunks already sent, the route sends one error frame whose `code` is 422, then `data: [DONE]`. No chunk carries a `finish_reason`. |
 | The stream ends with an error after the engine admits it, or a later chunk's prompt cannot be rendered | The error's status, such as 400 for a `VLLMValidationError` or another `ValueError`, 503 for a `RetryableRequestError` and 500 for any other `GenerationError`. The response carries no transcript. | Status 200. After the chunks already sent, the route sends one error frame whose `code` is the status in the previous column, then `data: [DONE]`. No chunk carries a `finish_reason`. |
 
 When the client disconnects, the route aborts the stream.

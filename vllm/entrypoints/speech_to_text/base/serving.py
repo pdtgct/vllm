@@ -28,7 +28,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.engine.types import SpeechToTextRequest
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
@@ -532,12 +532,21 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         outputs: AsyncGenerator[RequestOutput, None],
         request_id: str,
     ) -> AsyncGenerator[RequestOutput, None]:
-        """Yield `outputs`, raising `GenerationError` for an output that
-        finishes with `"error"` before the caller uses its text."""
+        """Yield `outputs`, raising for an output that shows a failed stream
+        before the caller uses its text: `GenerationError` for an `"error"`
+        finish, and `VLLMUnprocessableEntityError` for `"length"`, which means
+        that core dropped the audio past `max_model_len`, since it ignores
+        `max_tokens` for a stream."""
         async with aclosing(outputs):
             async for output in outputs:
                 for completion in output.outputs:
                     self._raise_if_error(completion.finish_reason, request_id)
+                    if completion.finish_reason == "length":
+                        raise VLLMUnprocessableEntityError(
+                            "The audio is too long for this model: its stream reached "
+                            f"max_model_len ({self.model_config.max_model_len}). "
+                            "Send shorter audio."
+                        )
                 yield output
 
     async def _generate_file_stream(
@@ -561,9 +570,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         raises the refusal, or the cancellation of the wait, after closing
         the stream.
 
-        The returned outputs raise any exception that ends the stream, and
-        `GenerationError` for an `"error"` finish, so that the route answers
-        with the error instead of a transcript."""
+        The returned outputs raise any exception that ends the stream, and one
+        for an `"error"` or `"length"` finish, so that the route answers with
+        the error instead of a transcript."""
         log_input = partial(
             self._log_inputs,
             request_id,
