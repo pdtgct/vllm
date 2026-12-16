@@ -6,6 +6,7 @@ import os
 import socket
 import time
 from collections.abc import AsyncGenerator, Iterable, Mapping
+from contextlib import aclosing
 from copy import copy
 from functools import partial
 from typing import Any
@@ -126,14 +127,15 @@ async def _with_credits(
     inputs: AsyncGenerator[StreamingInput, None], credits: asyncio.Semaphore
 ) -> AsyncGenerator[StreamingInput, None]:
     """Advance `inputs` only with a credit in hand; the end returns it."""
-    while True:
-        await credits.acquire()
-        try:
-            item = await anext(inputs)
-        except StopAsyncIteration:
-            credits.release()
-            return
-        yield item
+    async with aclosing(inputs):
+        while True:
+            await credits.acquire()
+            try:
+                item = await anext(inputs)
+            except StopAsyncIteration:
+                credits.release()
+                return
+            yield item
 
 
 class InputStreamError(Exception):
@@ -898,10 +900,16 @@ class AsyncLLM(EngineClient):
                     elif not errored:
                         queue.put(STREAM_FINISHED)
 
+        async def read_input_stream():
+            # Release what the caller's generator holds without waiting for
+            # garbage collection, however the task ends.
+            async with aclosing(input_stream):
+                await handle_inputs()
+
         # Ensure output handler is running.
         self._run_output_handler()
 
-        queue._input_stream_task = asyncio.create_task(handle_inputs())
+        queue._input_stream_task = asyncio.create_task(read_input_stream())
         return queue
 
     async def _admit_state_stream(

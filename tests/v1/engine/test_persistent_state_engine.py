@@ -723,6 +723,68 @@ async def test_stream_closes_and_ends_with_its_only_credit_held(monkeypatch, mod
     assert [r.resumable for r in _sent(llm)] == [True, False]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ending", "model"),
+    [
+        ("cancelled_at_credit_wait", "turn"),
+        ("cancelled_at_credit_wait", "input_driven"),
+        *(
+            (ending, model)
+            for ending in ("cancelled_at_send", "refused_input", "finished_session")
+            for model in ("ordinary", *STREAM_MODES)
+        ),
+    ],
+)
+async def test_input_generator_is_closed_when_its_stream_stops_reading_it(
+    monkeypatch, ending, model
+):
+    """The input task closes a generator that it leaves suspended at a `yield`,
+    for every model, so what the generator holds is released at once. The test
+    keeps a reference, so garbage collection cannot close it."""
+    mode = STREAM_MODES.get(model, dict(persistent_state=False))
+    max_pending = 2 if ending == "finished_session" else 1
+    llm = _state_llm(monkeypatch, max_pending=max_pending, **mode)
+    prompt = TokensPrompt(prompt_token_ids=[1])
+    if ending == "refused_input":
+        prompt = {"prompt_embeds": torch.zeros(1, 1)}
+    closed_by = None
+    finished = asyncio.Event()
+
+    async def send(request):
+        if ending == "cancelled_at_send":
+            await asyncio.Event().wait()
+
+    async def inputs():
+        nonlocal closed_by
+        try:
+            yield StreamingInput(prompt=prompt)
+            if ending == "finished_session":
+                await finished.wait()
+            yield StreamingInput(prompt=prompt)
+        except BaseException as e:
+            closed_by = type(e)
+            raise
+
+    llm.engine_core.add_request_async.side_effect = send
+    generator = inputs()
+    collector = await _open(llm, generator)
+    input_task = collector._input_stream_task
+    if ending != "refused_input":
+        await _until(lambda: llm.engine_core.add_request_async.called, "the input")
+        await _let_ready_tasks_run()
+        assert closed_by is None
+        if ending == "finished_session":
+            await llm.abort(collector.request_id, internal=True)
+            finished.set()
+        else:
+            collector.close()
+    await _until(input_task.done, "the input task to end")
+
+    assert input_task.exception() is None
+    assert closed_by is GeneratorExit
+
+
 # AsyncLLM policy of input-driven streams
 
 
