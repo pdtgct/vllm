@@ -204,9 +204,11 @@ class TranscriptionRequest(OpenAIBaseModel):
         stt_config: "SpeechToTextConfig",
         model_config: "ModelConfig",
         task_type: str,
+        is_final: bool = True,
     ) -> SpeechToTextParams:
         return SpeechToTextParams(
             audio=audio,
+            is_final=is_final,
             stt_config=stt_config,
             model_config=model_config,
             language=self.language,

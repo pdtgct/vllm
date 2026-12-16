@@ -28,6 +28,8 @@ async def run_stream(engine: AsyncLLM, prompts) -> str:
 
 `generate` is an async generator. When the caller first reads it, `AsyncLLM` asks the engine to admit the stream, before it reads the first input. It then reads and sends inputs, at most `max_pending_stream_inputs` (default 8) ahead of the completion reports the caller has received, and closes the stream when the input generator ends. An open stream holds its state and counts against `max_num_active_seqs` (default `max_num_seqs`) while it waits for input, so end the input generator to free it.
 
+As for any request with streaming input, `AsyncLLM` closes the input generator when it stops reading it. The generator must release what it holds when it receives `GeneratorExit` at a `yield` or `CancelledError` at an `await`, for example in a `finally` block.
+
 Core runs each input whole in one row, the stream's part of one step, so every input must fit one otherwise empty step: its tokens within `max_num_batched_tokens`, and within `max_num_scheduled_tokens` when that is set, and its multimodal items within the encoder compute budget and the encoder cache. Under async scheduling, core schedules a stream's next input while the rows of earlier inputs are still in flight.
 
 ## Outputs
@@ -81,6 +83,21 @@ A request of an input-driven model without streaming input, such as a prompt pas
 
 ## Speech-to-text routes
 
-`/v1/audio/transcriptions` and `/v1/audio/translations` do not currently serve an input-driven model: they answer status 400 with the message `The Transcriptions API is not supported for this model`, or `The Translations API` for translations. Those routes send each audio chunk of a file as a separate request, which would lose the state that a stream carries from one chunk to the next.
+For an input-driven model, `/v1/audio/transcriptions` and `/v1/audio/translations` send each file as one stream. The route decodes the file, splits the audio into chunks, sends the prompt of each chunk as one input and then ends the stream. Each chunk's prompt must therefore fit one otherwise empty step. The model's `SpeechToTextConfig` decides the split:
+
+- With `stream_chunk_samples` set to `n`, every chunk holds exactly `n` samples, counted at the configured `sample_rate` after resampling, except the last, which holds the remaining samples. The last chunk is empty when the file's length is a multiple of `n`. The route renders the first chunk's prompt before it opens the stream, and each later prompt when `AsyncLLM` reads it, so at most `max_pending_stream_inputs` rendered prompts wait for their completion reports.
+- With `stream_chunk_samples` unset, the route splits audio longer than `max_audio_clip_s` at quiet points, as for any other model, and renders every prompt before it opens the stream.
+
+Without `stream`, the route joins the texts of the stream's outputs with no separator and post-processes the result once. With `stream`, it sends a chunk for each output that has text, and sets `finish_reason` only on the last chunk; for `diarized_json`, it sends each segment when the model's parser completes it. Streamed usage counts the prompt tokens of every audio chunk that the model applied.
+
+The routes answer status 400 to `use_beam_search`, and to `response_format="verbose_json"`, which requests `logprobs`. Core ignores `max_completion_tokens`, which the routes pass as `max_tokens`.
+
+| Error | Response without `stream` | Response with `stream` |
+| ----- | ------------------------- | ---------------------- |
+| The file cannot be decoded, the model refuses the request while it builds a prompt that the route renders before it opens the stream, or `generate` refuses a parameter | Status 400 | Status 400 |
+| The engine is paused, or the active-request limit is reached | Status 503 | Status 503 |
+| The stream ends with an error after the engine admits it, or a later chunk's prompt cannot be rendered | The error's status, such as 400 for a `VLLMValidationError` or another `ValueError`, 503 for a `RetryableRequestError` and 500 for any other `GenerationError`. The response carries no transcript. | Status 200. After the chunks already sent, the route sends one error frame whose `code` is the status in the previous column, then `data: [DONE]`. No chunk carries a `finish_reason`. |
+
+When the client disconnects, the route aborts the stream.
 
 As for any model, `/v1/realtime` serves an input-driven model only if it implements `SupportsRealtime`. The route puts each output's token ids on the queue that the model's `buffer_realtime_audio` reads only when the model's `realtime_feeds_output_tokens` is true; an input-driven model sets it false. For every model, the route sends no `transcription.delta` for an output that carries no token and does not finish the request. When `generate` raises, the route sends one `error` event with code `processing_error` and no `transcription.done`. The route still passes the model's `realtime_max_tokens` as `max_tokens`, which core ignores in this mode.

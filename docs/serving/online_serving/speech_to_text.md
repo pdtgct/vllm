@@ -268,4 +268,4 @@ After the server receives SIGINT or SIGTERM, it accepts each new connection and 
 
 ## Models with Input-Driven Streams
 
-The Transcriptions and Translations APIs refuse a model that declares the input-driven persistent-state stream mode, with status 400: they would send each audio chunk of a file as a separate request, without the state such a model carries from one chunk to the next. The Realtime API serves such a model if it implements `SupportsRealtime`; [Speech-to-text routes](../../features/input_driven_streams.md#speech-to-text-routes) describes how.
+For a model that declares the input-driven persistent-state stream mode, the Transcriptions and Translations APIs send each file as one stream of its audio chunks, and an error ends the transcription: a response without `stream` carries no transcript, and a streaming response keeps the chunks it has already sent and then sends an error frame. The Realtime API serves such a model if it implements `SupportsRealtime`. [Speech-to-text routes](../../features/input_driven_streams.md#speech-to-text-routes) describes the responses and errors of these APIs for such a model.

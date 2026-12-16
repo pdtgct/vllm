@@ -7,15 +7,17 @@ import time
 import zlib
 from collections.abc import AsyncGenerator, Callable, Set
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property
+from contextlib import aclosing
+from functools import cached_property, partial
 from typing import Final, Literal, TypeAlias, TypeVar, cast
 
 import numpy as np
+from anyio import CancelScope
 from fastapi import Request
 from transformers import PreTrainedTokenizerBase
 
 import vllm.envs as envs
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     RequestResponseMetadata,
@@ -30,13 +32,14 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
+from vllm.lora.request import LoRARequest
 from vllm.model_executor.models import SupportsTranscription
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import RequestOutput
 from vllm.renderers.inputs import DictPrompt, EncoderDecoderDictPrompt
 from vllm.renderers.inputs.preprocess import parse_enc_dec_prompt, parse_model_prompt
-from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.sampling_params import BeamSearchParams, RequestOutputKind, SamplingParams
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
@@ -92,6 +95,141 @@ def asr_inter_chunk_separator(
     return "" if language and language.lower() in no_space_languages else " "
 
 
+async def _streaming_inputs(
+    engine_inputs: list[EngineInput] | AsyncGenerator[EngineInput, None],
+    admitted: asyncio.Future[None],
+    log_input: Callable[[EngineInput], None],
+) -> AsyncGenerator[StreamingInput, None]:
+    """Yield a file's chunk prompts as the inputs of one stream, resolving
+    `admitted` on the first read: `AsyncLLM` reads no input of a stream
+    before the engine admits it. Log each prompt rendered on demand."""
+    if not admitted.done():
+        admitted.set_result(None)
+    if isinstance(engine_inputs, list):
+        for engine_input in engine_inputs:
+            yield StreamingInput(prompt=engine_input)
+        return
+    async with aclosing(engine_inputs):
+        async for engine_input in engine_inputs:
+            log_input(engine_input)
+            yield StreamingInput(prompt=engine_input)
+
+
+async def _read_next(
+    outputs: AsyncGenerator[RequestOutput, None],
+) -> RequestOutput:
+    return await anext(outputs)
+
+
+def _resolve_admission(
+    admitted: asyncio.Future[None], first_read: asyncio.Task[RequestOutput]
+) -> None:
+    """Done-callback of a stream's first read: if `admitted` is pending,
+    resolve it from how the first read ended."""
+    if admitted.done():
+        return
+    if first_read.cancelled():
+        admitted.cancel()
+        return
+    exc = first_read.exception()
+    if exc is None or isinstance(exc, StopAsyncIteration):
+        # The first read returned an output, or the stream ended without
+        # one, so the engine admitted the stream.
+        admitted.set_result(None)
+    else:
+        admitted.set_exception(exc)
+
+
+async def _close_file_stream(
+    read: asyncio.Task[RequestOutput],
+    outputs: AsyncGenerator[RequestOutput, None],
+) -> None:
+    """Cancel a stream's last read if it is running, wait for it to end, then
+    close the stream's outputs, which closes the engine's generator.
+
+    The closing finishes even if the caller is cancelled while it runs, by a
+    cancel scope or any number of times by `Task.cancel`. The caller's last
+    `Task.cancel` is then raised in place of any exception of the closing; a
+    cancel scope's cancellation is delivered after the closing."""
+
+    async def close() -> None:
+        if not read.done():
+            read.cancel()
+        await asyncio.wait({read})
+        if not read.cancelled():
+            # Retrieve the read's exception, which the caller may not have.
+            read.exception()
+        await outputs.aclose()
+
+    closing = asyncio.create_task(close())
+    cancellation: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        while not closing.done():
+            try:
+                await asyncio.wait({closing})
+            except asyncio.CancelledError as e:
+                cancellation = e
+    if cancellation is not None:
+        if not closing.cancelled():
+            closing.exception()
+        try:
+            raise cancellation
+        finally:
+            # Break the cycle through this frame and the traceback.
+            cancellation = None
+    closing.result()
+
+
+async def _file_outputs(
+    outputs: AsyncGenerator[RequestOutput, None], admitted: asyncio.Future[None]
+) -> AsyncGenerator[RequestOutput | None, None]:
+    """Start reading a file's stream and yield `None` once the engine has
+    admitted it, then its outputs. Close the stream when this generator ends
+    or is closed.
+
+    Each read is shielded, so that a cancellation of the caller reaches it
+    only once, through `_close_file_stream`, and cannot interrupt the abort
+    with which `AsyncLLM.generate` answers it.
+
+    An output of the stream carries the prompt of its own input. The outputs
+    yielded here carry the prompts of the file's inputs up to theirs, so that
+    the routes count the prompt tokens of the whole file."""
+    prompt_token_ids: list[int] = []
+    read = asyncio.create_task(_read_next(outputs))
+    read.add_done_callback(partial(_resolve_admission, admitted))
+    try:
+        await admitted
+        yield None
+        while True:
+            try:
+                output = await asyncio.shield(read)
+            except StopAsyncIteration:
+                return
+            # A final output without tokens applies no input of its own.
+            if not output.finished or output.outputs[0].token_ids:
+                prompt_token_ids += output.prompt_token_ids or []
+            output.prompt_token_ids = prompt_token_ids
+            yield output
+            read = asyncio.create_task(_read_next(outputs))
+    finally:
+        await _close_file_stream(read, outputs)
+
+
+async def _file_events(
+    events: AsyncGenerator[str, None], outputs: AsyncGenerator[RequestOutput, None]
+) -> AsyncGenerator[str, None]:
+    """Yield an empty string, then the server-sent `events` made from a file's
+    `outputs`. Close `outputs` before this generator ends.
+
+    The route reads the empty string, because closing a generator that has not
+    started runs none of its code. The response can then close the stream by
+    closing this generator, even if its body is never read."""
+    async with aclosing(outputs):
+        yield ""
+        async for event in events:
+            yield event
+
+
 class SpeechToTextBaseServing(GenerateBaseServing):
     """Base class for speech-to-text operations like transcription and
     translation."""
@@ -119,6 +257,17 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self.asr_config = self.model_cls.get_speech_to_text_config(
             self.model_config, task_type
         )
+        if self.asr_config.stream_chunk_samples is not None:
+            if not self._is_input_driven:
+                raise ValueError(
+                    "stream_chunk_samples is not supported for this model: it "
+                    "requires persistent_state_stream_mode 'input_driven'"
+                )
+            if self.asr_config.max_audio_clip_s is not None:
+                raise ValueError(
+                    "stream_chunk_samples requires max_audio_clip_s to be None, "
+                    f"got {self.asr_config.max_audio_clip_s}"
+                )
         self.streaming_post_processor_cls = (
             self.model_cls.get_streaming_post_processor_cls()
         )
@@ -162,6 +311,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         model_cls = get_model_cls(self.model_config)
         return cast(type[SupportsTranscription], model_cls)
 
+    @property
+    def _is_input_driven(self) -> bool:
+        """Whether the model serves each file as one stream of its chunks."""
+        mode = getattr(self.model_config, "persistent_state_stream_mode", "turn")
+        return mode == "input_driven"
+
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
 
@@ -201,6 +356,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raise ValueError("The audio contains NaN or infinite samples.")
 
         duration = get_audio_duration(y=y, sr=sr)
+        if (size := self.asr_config.stream_chunk_samples) is not None:
+            # The last chunk holds the remaining samples, possibly none.
+            return [y[i : i + size] for i in range(0, len(y) + 1, size)], duration
+
         do_split_audio = self.asr_config.allow_audio_chunking and (
             self.asr_config.max_audio_clip_s is not None
             and duration > self.asr_config.max_audio_clip_s
@@ -281,7 +440,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         audio_data: bytes,
         request_id: str,
         data_parallel_rank: int | None = None,
-    ) -> tuple[list[EngineInput], float, list[float]]:
+    ) -> tuple[
+        list[EngineInput] | AsyncGenerator[EngineInput, None], float, list[float]
+    ]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
         request.to_language = (
@@ -314,13 +475,44 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 data_parallel_rank=data_parallel_rank,
             )
 
+        if self.asr_config.stream_chunk_samples is not None:
+            # Render chunk 0 here, so that the model can refuse the request
+            # before the engine admits its stream.
+            (engine_input,) = await self._render_chunks(request, chunks, range(1))
+            inputs_on_demand = self._render_on_demand(request, chunks, engine_input)
+            return inputs_on_demand, duration, chunk_start_offsets
+
+        engine_inputs = await self._render_chunks(request, chunks, range(len(chunks)))
+
+        return engine_inputs, duration, chunk_start_offsets
+
+    async def _render_on_demand(
+        self,
+        request: SpeechToTextRequest,
+        chunks: list[np.ndarray],
+        engine_input: EngineInput,
+    ) -> AsyncGenerator[EngineInput, None]:
+        """Yield chunk 0's prompt, `engine_input`, then render each later chunk
+        when it is read."""
+        yield engine_input
+        for idx in range(1, len(chunks)):
+            (engine_input,) = await self._render_chunks(
+                request, chunks, range(idx, idx + 1)
+            )
+            yield engine_input
+
+    async def _render_chunks(
+        self, request: SpeechToTextRequest, chunks: list[np.ndarray], indices: range
+    ) -> list[EngineInput]:
+        """Render the prompts of the file's chunks at `indices`."""
         parsed_prompts: list[DictPrompt] = []
-        for chunk in chunks:
+        for idx in indices:
             stt_params = request.build_stt_params(
-                audio=chunk,
+                audio=chunks[idx],
                 stt_config=self.asr_config,
                 model_config=self.model_config,
                 task_type=self.task_type,
+                is_final=idx == len(chunks) - 1,
             )
             prompt = self.model_cls.get_generation_prompt(stt_params)
 
@@ -333,9 +525,74 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
             parsed_prompts.append(parsed_prompt)
 
-        engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
+        return await self.renderer.render_cmpl_async(parsed_prompts)
 
-        return engine_inputs, duration, chunk_start_offsets
+    async def _raise_on_error_finish(
+        self,
+        outputs: AsyncGenerator[RequestOutput, None],
+        request_id: str,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Yield `outputs`, raising `GenerationError` for an output that
+        finishes with `"error"` before the caller uses its text."""
+        async with aclosing(outputs):
+            async for output in outputs:
+                for completion in output.outputs:
+                    self._raise_if_error(completion.finish_reason, request_id)
+                yield output
+
+    async def _generate_file_stream(
+        self,
+        engine_inputs: list[EngineInput] | AsyncGenerator[EngineInput, None],
+        sampling_params: SamplingParams,
+        request_id: str,
+        *,
+        raw_request: Request | None,
+        lora_request: LoRARequest | None,
+        data_parallel_rank: int | None,
+    ) -> AsyncGenerator[RequestOutput, None]:
+        """Send a file's chunk prompts, in order, as the inputs of one stream
+        whose input generator ends after the last of them, and return the
+        stream's outputs, which own the stream, once the engine has admitted it.
+
+        `AsyncLLM.generate` asks the engine to admit the stream only when its
+        outputs are first read, so this method starts that read and waits for
+        the admission, not for the first output: the route then answers an
+        admission refusal with its HTTP status, with `stream` as well. It
+        raises the refusal, or the cancellation of the wait, after closing
+        the stream.
+
+        The returned outputs raise any exception that ends the stream, and
+        `GenerationError` for an `"error"` finish, so that the route answers
+        with the error instead of a transcript."""
+        log_input = partial(
+            self._log_inputs,
+            request_id,
+            params=sampling_params,
+            lora_request=lora_request,
+        )
+        if isinstance(engine_inputs, list):
+            for engine_input in engine_inputs:
+                log_input(engine_input)
+        trace_headers = (
+            None
+            if raw_request is None
+            else await self._get_trace_headers(raw_request.headers)
+        )
+        admitted: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        outputs = self._raise_on_error_finish(
+            self.engine_client.generate(
+                _streaming_inputs(engine_inputs, admitted, log_input),
+                sampling_params,
+                request_id,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                data_parallel_rank=data_parallel_rank,
+            ),
+            request_id,
+        )
+        file_outputs = _file_outputs(outputs, admitted)
+        await anext(file_outputs)
+        return cast(AsyncGenerator[RequestOutput, None], file_outputs)
 
     def _preprocess_verbose_prompt(self, prompt: EncoderDecoderDictPrompt):
         dec_prompt = prompt["decoder_prompt"]
@@ -456,13 +713,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         if error_check_ret is not None:
             return error_check_ret
 
-        mode = getattr(self.model_config, "persistent_state_stream_mode", "turn")
-        if mode == "input_driven":
-            # Each chunk would run as a separate request, without the state
-            # that an input-driven stream carries from one chunk to the next.
-            api = "Transcriptions" if self.task_type == "transcribe" else "Translations"
+        input_driven = self._is_input_driven
+        if input_driven and request.use_beam_search:
+            # Beam search sends each chunk as plain requests, not as a stream.
             return self.create_error_response(
-                f"The {api} API is not supported for this model"
+                "use_beam_search is not supported for this model",
+                param="use_beam_search",
             )
 
         if not request.model:
@@ -528,7 +784,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         input_len = (
             SpeechToTextBaseServing._get_decoder_prompt_len(engine_inputs)
-            if request.use_beam_search
+            if request.use_beam_search and isinstance(engine_inputs, list)
             else 0
         )
 
@@ -554,71 +810,95 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 max_tokens,
                 self.default_sampling_params,
             )
+            if input_driven:
+                # A stream takes `DELTA` output only.
+                sampling_params.output_kind = RequestOutputKind.DELTA
 
         if request.response_format == "verbose_json":
             sampling_params.logprobs = 1
 
-        engine_request_ids = [
-            request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
-            for idx in range(len(engine_inputs))
-        ]
+        if input_driven:
+            # The file's outputs form one transcript from the file's start.
+            engine_request_ids = [request_id]
+            chunk_start_offsets = [0.0]
+        else:
+            assert isinstance(engine_inputs, list)
+            engine_request_ids = [
+                request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
+                for idx in range(len(engine_inputs))
+            ]
         # Protocol default is not copied onto duck-typed ASR models.
         supports_temperature_fallback = getattr(
             self.model_cls, "supports_temperature_fallback", False
         )
         list_result_generator = []
         try:
-            for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
-                self._log_inputs(
-                    request_id_item,
-                    engine_input,
-                    params=sampling_params,
-                    lora_request=lora_request,
-                )
-
-                trace_headers = (
-                    None
-                    if raw_request is None
-                    else await self._get_trace_headers(raw_request.headers)
-                )
-
-                if isinstance(sampling_params, BeamSearchParams):
-                    generator = self.beam_search(
-                        prompt=engine_input,
-                        params=sampling_params,
-                        request_id=request_id_item,
+            if input_driven:
+                list_result_generator.append(
+                    await self._generate_file_stream(
+                        engine_inputs,
+                        cast(SamplingParams, sampling_params),
+                        request_id,
+                        raw_request=raw_request,
                         lora_request=lora_request,
-                        trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
                     )
-                elif (
-                    self.task_type == "transcribe"
-                    and supports_temperature_fallback
-                    and not request.stream
-                    and sampling_params.temperature == 0
+                )
+            else:
+                assert isinstance(engine_inputs, list)
+                for request_id_item, engine_input in zip(
+                    engine_request_ids, engine_inputs
                 ):
-                    generator = generate_with_temperature_fallback(
-                        self.engine_client.generate,
-                        engine_input,
-                        sampling_params,
+                    self._log_inputs(
                         request_id_item,
-                        vocab_size=self.model_config.get_vocab_size(),
-                        long_form=len(engine_inputs) > 1,
-                        lora_request=lora_request,
-                        trace_headers=trace_headers,
-                        data_parallel_rank=data_parallel_rank,
-                    )
-                else:
-                    generator = self.engine_client.generate(
                         engine_input,
-                        sampling_params,
-                        request_id_item,
+                        params=sampling_params,
                         lora_request=lora_request,
-                        trace_headers=trace_headers,
-                        data_parallel_rank=data_parallel_rank,
                     )
 
-                list_result_generator.append(generator)
+                    trace_headers = (
+                        None
+                        if raw_request is None
+                        else await self._get_trace_headers(raw_request.headers)
+                    )
+
+                    if isinstance(sampling_params, BeamSearchParams):
+                        generator = self.beam_search(
+                            prompt=engine_input,
+                            params=sampling_params,
+                            request_id=request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+                    elif (
+                        self.task_type == "transcribe"
+                        and supports_temperature_fallback
+                        and not request.stream
+                        and sampling_params.temperature == 0
+                    ):
+                        generator = generate_with_temperature_fallback(
+                            self.engine_client.generate,
+                            engine_input,
+                            sampling_params,
+                            request_id_item,
+                            vocab_size=self.model_config.get_vocab_size(),
+                            long_form=len(engine_inputs) > 1,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+                    else:
+                        generator = self.engine_client.generate(
+                            engine_input,
+                            sampling_params,
+                            request_id_item,
+                            lora_request=lora_request,
+                            trace_headers=trace_headers,
+                            data_parallel_rank=data_parallel_rank,
+                        )
+
+                    list_result_generator.append(generator)
         except asyncio.CancelledError:
             logger.info(
                 "Request %s cancelled; aborting %d transcription engine request(s).",
@@ -636,7 +916,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         if request.stream:
-            return stream_generator_method(
+            events = stream_generator_method(
                 request,
                 list_result_generator,
                 request_id,
@@ -644,6 +924,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 duration_s,
                 separator,
             )
+            if input_driven:
+                events = _file_events(events, list_result_generator[0])
+                await anext(events)
+            return events
         # Non-streaming response.
         try:
             assert list_result_generator is not None
@@ -677,7 +961,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
-                elif request.response_format == "diarized_json":
+                elif request.response_format == "diarized_json" or input_driven:
                     chunk_text_parts[idx].append(op.outputs[0].text)
                 else:
                     raw_text = op.outputs[0].text
@@ -690,7 +974,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 for segment in segment_parts
             ]
             text_parts = [text for text_part in chunk_text_parts for text in text_part]
-            text = separator.join(text_parts)
+            if input_driven:
+                # The stream's outputs are one decode of the file, so their
+                # texts join without a separator and are processed once.
+                text = "".join(text_parts)
+                if request.response_format in ("text", "json"):
+                    text = self.model_cls.post_process_output(text, self.model_config)
+            else:
+                text = separator.join(text_parts)
             if self.task_type == "transcribe":
                 final_response: ResponseType
                 # add usage in TranscriptionResponse.
@@ -816,9 +1107,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     assert len(res.outputs) == 1
                     output = res.outputs[0]
 
-                    output_text = post_processor.process_delta(
-                        output.text, output.finish_reason is not None
-                    )
+                    # An input-driven stream's completion report carries a
+                    # finish_reason but does not finish the request.
+                    finished = res.finished and output.finish_reason is not None
+                    output_text = post_processor.process_delta(output.text, finished)
 
                     # dont add separator to the first chunk
                     if (
@@ -829,14 +1121,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         output_text = separator + output_text
                         beginning_of_chunk = False
 
-                    if output.finish_reason is None and not output_text:
+                    if not finished and not output_text:
                         completion_tokens += len(output.token_ids)
                         continue
 
                     delta_message = DeltaMessage(content=output_text)
                     completion_tokens += len(output.token_ids)
 
-                    if output.finish_reason is None:
+                    if not finished:
                         # Still generating, send delta update.
                         choice_data = response_stream_choice_class(delta=delta_message)
                     else:

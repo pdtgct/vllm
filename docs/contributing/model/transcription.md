@@ -200,6 +200,8 @@ The API server takes care of basic audio I/O and optional chunking before buildi
 
 - Resampling: Input audio is resampled to `SpeechToTextConfig.sample_rate`. Models can set specific `audio_resample_method` (e.g., `pyav`, `scipy`, `torchaudio`, etc) to decode at the native sample rate, then resample with `AudioResampler` before duration calculation and chunking. This can match a model's reference audio frontend without changing other models' defaults.
 - Chunking: If `SpeechToTextConfig.allow_audio_chunking` is True and the duration exceeds `max_audio_clip_s`, the server splits the audio into chunks and generates a prompt per chunk. There is no overlap between chunks, overlap_chunk_second controls the size of the search window used to find the split point.
+- Exact-length chunks: An [input-driven model](persistent_state.md#input-driven-models) can set `SpeechToTextConfig.stream_chunk_samples`, with `max_audio_clip_s=None`, to receive consecutive chunks of exactly that many samples, counted at `sample_rate` after resampling. The last chunk holds the remaining samples, possibly none.
+- Last chunk: `stt_params.is_final` is true only for the last chunk of a file, however the server splits it. A file that is not split is one chunk.
 - Energy-aware splitting: When `min_energy_split_window_size` is set, the server finds low-energy regions to minimize cutting within words.
 
 Relevant server logic:
@@ -217,12 +219,13 @@ Relevant server logic:
                         and duration > self.asr_config.max_audio_clip_s)
         chunks = [y] if not do_split_audio else self._split_audio(y, int(sr))
         prompts = []
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks):
             stt_params = request.build_stt_params(
                 audio=chunk,
                 stt_config=self.asr_config,
                 model_config=self.model_config,
                 task_type=self.task_type,
+                is_final=idx == len(chunks) - 1,
             )
             prompt = self.model_cls.get_generation_prompt(stt_params)
             prompts.append(prompt)

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import Field
+
 from vllm.config.utils import config
 
 if TYPE_CHECKING:
@@ -54,6 +56,9 @@ class SpeechToTextParams:
     """Transcript style, e.g. `"verbatim"` or `"clean"` (model-dependent,
     validated by `SupportsTranscription.validate_transcript_mode`)."""
 
+    is_final: bool = True
+    """Whether `audio` is the file's last chunk."""
+
     extra_args: dict[str, str | int | float | list[str | int | float]] | None = None
     """Request extensions supplied through vllm_xargs."""
 
@@ -87,6 +92,14 @@ class SpeechToTextConfig:
     audio chunks. The algorithm looks for the quietest moment within this
     window to minimize cutting through speech. Default 1600 samples ≈ 100ms
     at 16kHz. If None, no chunking will be done."""
+
+    stream_chunk_samples: int | None = Field(default=None, ge=1)
+    """For an input-driven model, the exact length of each audio chunk of a file
+    but the last, in samples at `sample_rate`, after resampling. The last chunk
+    holds the remaining samples and is empty when the file's length is a multiple
+    of this value. The server renders each chunk's prompt only when the file's
+    stream needs it. Requires `max_audio_clip_s` to be None. `None` means that
+    `max_audio_clip_s` decides the chunks."""
 
     @property
     def allow_audio_chunking(self) -> bool:

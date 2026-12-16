@@ -2,7 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared utilities for speech-to-text API routes."""
 
+from collections.abc import AsyncGenerator
+
+from anyio import CancelScope
 from fastapi import UploadFile
+from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -13,6 +18,21 @@ _MAX_SIZE_MESSAGE = (
     "Maximum file size exceeded. "
     "Set VLLM_MAX_AUDIO_CLIP_FILESIZE_MB to increase this limit."
 )
+
+
+class TranscriptStreamingResponse(StreamingResponse):
+    def __init__(self, stream: AsyncGenerator[str, None]) -> None:
+        super().__init__(content=stream, media_type="text/event-stream")
+        self._stream = stream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A disconnect during send can leave the generator suspended at
+            # yield, or unread if it comes before the body.
+            with CancelScope(shield=True):
+                await self._stream.aclose()
 
 
 async def read_upload_with_limit(

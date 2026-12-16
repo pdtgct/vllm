@@ -6,14 +6,17 @@ from http import HTTPStatus
 from typing import Annotated
 
 from fastapi import APIRouter, Form, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import (
     load_aware_call,
     with_cancellation,
 )
-from vllm.entrypoints.speech_to_text.base.utils import read_upload_with_limit
+from vllm.entrypoints.speech_to_text.base.utils import (
+    TranscriptStreamingResponse,
+    read_upload_with_limit,
+)
 
 from .protocol import TranslationRequest, TranslationResponseVariant
 from .serving import OpenAIServingTranslation
@@ -55,4 +58,4 @@ async def create_translations(
     elif isinstance(generator, TranslationResponseVariant):
         return JSONResponse(content=generator.model_dump())
 
-    return StreamingResponse(content=generator, media_type="text/event-stream")
+    return TranscriptStreamingResponse(generator)
