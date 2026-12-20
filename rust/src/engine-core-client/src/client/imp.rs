@@ -158,6 +158,33 @@ impl ClientInner {
         Ok(registered)
     }
 
+    /// Register a persistent-state stream, which stays registered until the
+    /// engine core's terminal output. Its outputs are not batched: each
+    /// finished input must reach the consumer.
+    pub fn register_state_stream(
+        &self,
+        request_id: String,
+        lora_name: Option<String>,
+        data_parallel_rank: Option<u32>,
+    ) -> Result<(EngineId, OutputReceiver)> {
+        let mut registry = self.request_reg.lock();
+        if registry.is_closed() {
+            return Err(self.closed_error());
+        }
+        let registered = registry.register(
+            request_id.clone(),
+            lora_name,
+            data_parallel_rank,
+            NonZeroU32::MIN,
+        )?;
+        registry.hold_as_state_stream(&request_id);
+        Ok(registered)
+    }
+
+    pub fn msgpack_zero_copy_threshold(&self) -> usize {
+        self.msgpack_zero_copy_threshold
+    }
+
     /// Allocate the next utility `call_id` and register its waiting receiver.
     pub fn allocate_and_register_utility_call(&self) -> Result<(u64, UtilityReceiver)> {
         let mut registry = self.utility_reg.lock();
@@ -454,7 +481,7 @@ impl ClientInner {
             .await?
     }
 
-    async fn send_encoded_to_engine(
+    pub async fn send_encoded_to_engine(
         &self,
         engine_id: &EngineId,
         request_type: EngineCoreRequestType,

@@ -136,6 +136,9 @@ pub struct EngineCoreOutputStream {
     sample_logprobs_width: Option<usize>,
     abort_tx: mpsc::UnboundedSender<AbortRequest>,
     state: State,
+    /// Whether the request is a persistent-state stream; see
+    /// [`EngineCoreOutput::ends_request`].
+    state_stream: bool,
     rx: OutputReceiver,
 }
 
@@ -153,8 +156,22 @@ impl EngineCoreOutputStream {
             sample_logprobs_width,
             abort_tx,
             state: State::Running,
+            state_stream: false,
             rx,
         }
+    }
+
+    /// Keep the stream open across the finish of each input, until the engine
+    /// core's terminal output.
+    pub(crate) fn hold_as_state_stream(mut self) -> Self {
+        self.state_stream = true;
+        self
+    }
+
+    /// Drop the stream without aborting its request, which the engine does not
+    /// hold. An abort sent later could reach a new request of the same id.
+    pub(crate) fn discard(mut self) {
+        self.state = State::Finished;
     }
 
     /// Return the engine-core `request_id` bound to this stream.
@@ -199,7 +216,7 @@ impl Stream for EngineCoreOutputStream {
                         // terminated with cleanly-finished state and expect no more outputs to
                         // come. Only the last output of a delivery can be terminal.
                         let output = delivery.last();
-                        if output.finished() {
+                        if output.ends_request(self.state_stream) {
                             // Validation failures and retryable rejections are expected.
                             if output.finish_reason == Some(EngineCoreFinishReason::Error)
                                 && !output.error.as_ref().is_some_and(|error| {

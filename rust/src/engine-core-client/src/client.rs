@@ -35,10 +35,12 @@ mod output_channel;
 mod readiness;
 mod state;
 mod stream;
+mod stream_input;
 
 pub use health::NotReady;
 pub use state::RequestObserver;
 pub use stream::{EngineCoreOutputStream, EngineCoreStreamDelivery, EngineCoreStreamOutput};
+pub use stream_input::EngineCoreStreamInput;
 
 /// How the frontend acquires its request/response transport with Python
 /// `EngineCoreProc`s.
@@ -868,6 +870,68 @@ impl EngineCoreClient {
         }
 
         result
+    }
+
+    /// Have one engine admit a persistent-state stream before any of its
+    /// input, and return the stream's two halves. `admission` carries the
+    /// stream's parameters and no prompt.
+    ///
+    /// The output stream stays open across the finish of each input and ends
+    /// with the engine core's terminal output; dropping it earlier aborts the
+    /// stream. A refusal is [`Error::StreamRefused`].
+    pub async fn open_stream(
+        &self,
+        mut admission: EngineCoreRequest,
+    ) -> Result<(EngineCoreStreamInput, EngineCoreOutputStream)> {
+        admission.client_index = self.config.client_index;
+        admission.resumable = true;
+        // A utility argument is decoded generically, where an empty prompt
+        // would not convert to the ndarray field; the engine restores it.
+        admission.prompt_token_ids = None;
+        admission.validate()?;
+
+        let request_id = admission.request_id.clone();
+        let (engine_id, rx) = self.inner.register_state_stream(
+            request_id.clone(),
+            admission.lora_request.as_ref().map(|lora| lora.lora_name.clone()),
+            admission.data_parallel_rank,
+        )?;
+        // From here, dropping the stream aborts it: the engine may hold the
+        // stream as soon as the admission is sent.
+        let stream = EngineCoreOutputStream::new(
+            request_id.clone(),
+            engine_id.engine_index().unwrap_or(0),
+            (admission.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width()),
+            self.abort_tx.clone(),
+            rx,
+        )
+        .hold_as_state_stream();
+
+        let refusal: Option<String> = (self.inner)
+            .call_utility_on(
+                std::slice::from_ref(&engine_id),
+                "admit_stream",
+                (admission,),
+                None,
+            )
+            .await?
+            .pop()
+            .expect("one result per engine");
+        if let Some(reason) = refusal {
+            // The engine holds nothing to abort.
+            self.inner.rollback_request(&request_id);
+            stream.discard();
+            return Err(Error::StreamRefused { request_id, reason });
+        }
+
+        let input = EngineCoreStreamInput {
+            inner: self.inner.clone(),
+            coordinator: self.coordinator.clone(),
+            engine_id,
+            request_id,
+            client_index: self.config.client_index,
+        };
+        Ok((input, stream))
     }
 
     /// Abort currently in-flight requests by request ID.

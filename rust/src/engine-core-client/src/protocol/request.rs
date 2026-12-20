@@ -141,6 +141,10 @@ pub struct EngineCoreRequest {
     /// keys the engine would add (LoRA, multimodal, cache salt).
     #[serde(default)]
     pub block_hashes: Option<Vec<BlockHash>>,
+    /// Set on every input of an admitted persistent-state stream, including
+    /// the close signal, so a late input cannot open a new request.
+    #[serde(default)]
+    pub continuation: bool,
 }
 
 /// A prefix-cache block hash, carried as msgpack bin like Python `bytes`.
@@ -267,7 +271,7 @@ mod tests {
             other => panic!("expected array, got {other:?}"),
         };
 
-        assert_eq!(array.len(), 23);
+        assert_eq!(array.len(), 24);
         assert_eq!(array[0], Value::from("req-1"));
         assert_eq!(array[2], Value::Nil);
         assert_eq!(array[4], Value::Nil);
@@ -277,6 +281,7 @@ mod tests {
         assert!(matches!(&array[21], Value::Map(_)));
         // `block_hashes`, filled in by the client.
         assert_eq!(array[22], Value::Nil);
+        assert_eq!(array[23], Value::from(false));
     }
 
     #[test]

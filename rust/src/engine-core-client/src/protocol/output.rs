@@ -253,6 +253,13 @@ impl EngineCoreOutput {
         self.finish_reason.is_some()
     }
 
+    /// Returns whether this output is the last one of its request. Every
+    /// input of a persistent-state stream finishes, and only the engine core
+    /// knows which finish ends the stream.
+    pub fn ends_request(&self, state_stream: bool) -> bool {
+        self.finished() && (self.terminal || !state_stream)
+    }
+
     /// Move the large arrays of wire-format fields into the ordered
     /// auxiliary-frame list, the inverse of [`Self::resolve_in_place`].
     fn extract_aux_frames(&mut self, aux_frames: &mut Vec<Bytes>, threshold: usize) {

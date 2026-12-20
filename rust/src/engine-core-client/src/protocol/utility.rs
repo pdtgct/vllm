@@ -12,7 +12,7 @@ use serde_tuple::{Deserialize_tuple, Serialize_tuple};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use thiserror_ext::AsReport;
 
-use super::{OpaqueValue, default_opaque_value_nil};
+use super::{OpaqueValue, default_opaque_value_nil, encode_msgpack};
 use crate::error::{Error, Result};
 
 /// How pause/sleep utility calls handle in-flight requests.
@@ -294,13 +294,18 @@ impl EngineCoreUtilityRequest {
     where
         T: Serialize + std::fmt::Debug,
     {
-        let args = rmpv::ext::to_value(&args).map_err(|error| Error::Encode {
-            target_type: type_name::<T>(),
-            message: format!(
-                "failed to encode utility args `{args:?}`: {}",
-                error.to_report_string()
-            ),
-        })?;
+        // Encoded as an add request encodes its fields, so that an argument
+        // holding a struct Python decodes from a map arrives as one.
+        let args =
+            rmpv::decode::read_value(&mut encode_msgpack(&args)?.as_slice()).map_err(|error| {
+                Error::Encode {
+                    target_type: type_name::<T>(),
+                    message: format!(
+                        "failed to encode utility args `{args:?}`: {}",
+                        error.to_report_string()
+                    ),
+                }
+            })?;
         let args = match args {
             Value::Nil => Value::Array(Vec::new()),
             other => other,

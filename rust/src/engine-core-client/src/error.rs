@@ -84,6 +84,10 @@ pub enum Error {
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]
     ClientClosed { message: String },
+    /// The engine core refused to admit a persistent-state stream. `reason` is
+    /// the engine's refusal code, such as `capacity`.
+    #[error("engine refused stream `{request_id}`: {reason}")]
+    StreamRefused { request_id: String, reason: String },
     #[error("request output stream for `{request_id}` closed unexpectedly")]
     RequestStreamClosed { request_id: String },
     #[error("profiling session is already active")]

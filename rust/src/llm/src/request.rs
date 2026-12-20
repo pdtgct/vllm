@@ -152,6 +152,7 @@ impl GenerateRequest {
                 // Computed by the engine-core client, which knows the engine's
                 // prefix hash config.
                 block_hashes: None,
+                continuation: false,
             },
         })
     }

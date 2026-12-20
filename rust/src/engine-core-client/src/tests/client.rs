@@ -5031,3 +5031,270 @@ fn validates_profile_prefixes() {
     }
     assert!(!valid_profile_prefix(&"a".repeat(129)));
 }
+
+async fn recv_admit_stream(dealer: &mut DealerSocket) -> (u64, Value) {
+    let utility = recv_engine_message(dealer).await;
+    assert_eq!(utility[0].as_ref(), &[0x03]);
+    let Value::Array(mut array) = decode_value(&utility[1]) else {
+        panic!("expected utility payload array");
+    };
+    assert_eq!(array[2], Value::from("admit_stream"));
+    let Value::Array(mut args) = array.remove(3) else {
+        panic!("expected utility arguments");
+    };
+    assert_eq!(args.len(), 1);
+    (array[1].as_u64().expect("call_id"), args.remove(0))
+}
+
+async fn send_admission_reply(push: &mut PushSocket, call_id: u64, refusal: Option<&str>) {
+    send_outputs(
+        push,
+        UtilityCallOutput {
+            engine_index: 0,
+            timestamp: 0.0,
+            output: UtilityOutput {
+                call_id: call_id.into(),
+                failure_message: None,
+                result: Some(utility_result_value(refusal)),
+            },
+        }
+        .into(),
+    )
+    .await;
+}
+
+fn stream_batch(output: EngineCoreOutput) -> EngineCoreOutputs {
+    RequestBatchOutputs {
+        outputs: vec![output],
+        ..Default::default()
+    }
+    .into()
+}
+
+/// A persistent-state stream: the admission precedes any input, every input
+/// continues the admitted request and finishes on its own, and only the
+/// engine's terminal output ends the output stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_stream_stays_open_until_the_terminal_output() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-state-stream".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let (call_id, admission) = recv_admit_stream(dealer).await;
+                let admission =
+                    EngineCoreRequest::from_frames(&[encode_value(&admission).into()]).unwrap();
+                seen_tx.send(admission).unwrap();
+                send_admission_reply(push, call_id, None).await;
+
+                for (tokens, terminal) in [(vec![7, 8], false), (vec![9], false), (vec![], true)] {
+                    let add = recv_engine_message(dealer).await;
+                    assert_eq!(add[0].as_ref(), &[0x00]);
+                    seen_tx.send(crate::test_utils::decode_add_request(&add)).unwrap();
+                    let finish_reason = if terminal {
+                        EngineCoreFinishReason::Stop
+                    } else {
+                        EngineCoreFinishReason::InputComplete
+                    };
+                    send_outputs(
+                        push,
+                        stream_batch(EngineCoreOutput {
+                            terminal,
+                            ..request_output("stream-1", tokens, Some(finish_reason))
+                        }),
+                    )
+                    .await;
+                }
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            5,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let request = || EngineCoreRequest {
+        block_hashes: None,
+        ..sample_request_with_id("stream-1")
+    };
+    let (input, mut outputs) = client.open_stream(request()).await.unwrap();
+    input.send(request()).await.unwrap();
+    let first = outputs.next().await.unwrap().unwrap();
+    input
+        .send(EngineCoreRequest {
+            request_id: "ignored".to_string(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    let second = outputs.next().await.unwrap().unwrap();
+    input.close(request()).await.unwrap();
+    let last = outputs.next().await.unwrap().unwrap();
+    assert!(outputs.next().await.is_none());
+
+    let reported: Vec<_> = [first, second, last]
+        .iter()
+        .map(|delivery| {
+            let output = delivery.last();
+            (
+                output.new_token_ids.clone(),
+                output.finish_reason,
+                output.terminal,
+            )
+        })
+        .collect();
+    expect_test::expect![[r#"
+        [
+            (
+                [
+                    7,
+                    8,
+                ],
+                Some(
+                    InputComplete,
+                ),
+                false,
+            ),
+            (
+                [
+                    9,
+                ],
+                Some(
+                    InputComplete,
+                ),
+                false,
+            ),
+            (
+                [],
+                Some(
+                    Stop,
+                ),
+                true,
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&reported);
+
+    let mut seen = Vec::new();
+    while let Ok(request) = seen_rx.try_recv() {
+        seen.push((
+            request.request_id.clone(),
+            decode_prompt_token_ids(&request),
+            request.resumable,
+            request.continuation,
+            request.client_index,
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            (
+                "stream-1",
+                None,
+                true,
+                false,
+                5,
+            ),
+            (
+                "stream-1",
+                Some(
+                    [
+                        11,
+                        22,
+                    ],
+                ),
+                true,
+                true,
+                5,
+            ),
+            (
+                "stream-1",
+                Some(
+                    [
+                        11,
+                        22,
+                    ],
+                ),
+                true,
+                true,
+                5,
+            ),
+            (
+                "stream-1",
+                Some(
+                    [
+                        11,
+                        22,
+                    ],
+                ),
+                false,
+                true,
+                5,
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&seen);
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+/// A refused admission returns the engine's reason and leaves nothing
+/// registered, so the id is free again and no abort is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_state_stream_reports_the_reason() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-state-stream-refusal".to_vec(),
+        |dealer, push| {
+            Box::pin(async move {
+                let (call_id, _) = recv_admit_stream(dealer).await;
+                send_admission_reply(push, call_id, Some("capacity")).await;
+                // The next message is the second admission, not an abort.
+                let (call_id, _) = recv_admit_stream(dealer).await;
+                send_admission_reply(push, call_id, Some("capacity")).await;
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            5,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    for _ in 0..2 {
+        let error = client.open_stream(sample_request_with_id("stream-1")).await.err().unwrap();
+        expect_test::expect!["engine refused stream `stream-1`: capacity"]
+            .assert_eq(&error.to_string());
+    }
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}

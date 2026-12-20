@@ -41,6 +41,9 @@ struct TrackedRequest {
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
     observer: Option<Box<dyn RequestObserver>>,
+    /// Whether the request is a persistent-state stream, which stays until
+    /// the engine core's terminal output.
+    state_stream: bool,
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -207,10 +210,18 @@ impl RequestRegistry {
                 lora,
                 admission_stats_generation,
                 observer: None,
+                state_stream: false,
             },
         );
 
         Ok((engine_id, rx))
+    }
+
+    /// Keep a request just registered until the engine core's terminal
+    /// output: it is a persistent-state stream, whose every input finishes.
+    pub fn hold_as_state_stream(&mut self, request_id: &str) {
+        let tracked = (self.requests.get_mut(request_id)).expect("the request was just registered");
+        tracked.state_stream = true;
     }
 
     /// Attach an observer to a request just registered. It sees the request's
@@ -276,16 +287,15 @@ impl RequestRegistry {
         {
             observer.observe_output(&output.output);
         }
-        if output.finished() {
-            match self.remove(output.request_id.as_str()) {
-                Some((mut sender, _)) => sender.send(output),
-                None => return Some(output),
-            }
+        let Some(tracked) = self.requests.get_mut(output.request_id.as_str()) else {
+            return Some(output);
+        };
+        if output.ends_request(tracked.state_stream) {
+            let (mut sender, _) =
+                self.remove(output.request_id.as_str()).expect("the request is tracked");
+            sender.send(output);
         } else {
-            match self.requests.get_mut(output.request_id.as_str()) {
-                Some(tracked) => tracked.sender.send(output),
-                None => return Some(output),
-            }
+            tracked.sender.send(output);
         }
         None
     }
