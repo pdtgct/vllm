@@ -83,17 +83,8 @@ struct Connection {
 }
 
 pub async fn realtime(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(move |mut socket| async move {
-        if state.draining().is_cancelled() {
-            // Accepted first so the client gets a close code rather than an
-            // HTTP error.
-            let frame = CloseFrame {
-                code: close_code::AWAY,
-                reason: "Server shutting down".into(),
-            };
-            let _ = socket.send(Message::Close(Some(frame))).await;
-            return;
-        }
+    upgrade.on_upgrade(move |socket| async move {
+        let draining = state.draining().clone();
         let model = Arc::clone(state.realtime_model().expect("the route needs a realtime model"));
         let mut connection = Connection {
             socket,
@@ -104,8 +95,24 @@ pub async fn realtime(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgr
             audio: VecDeque::new(),
             generation: None,
         };
+        // An upgraded connection is outside the server's connection drain,
+        // so it ends itself when the drain begins. A connection made during
+        // the drain is accepted first, so the client gets a close code
+        // rather than an HTTP error.
+        let drained = tokio::select! {
+            biased;
+            () = draining.cancelled() => true,
+            _ = connection.run() => false,
+        };
         // Dropping the connection aborts a transcription in progress.
-        let _ = connection.run().await;
+        let Connection { mut socket, .. } = connection;
+        if drained {
+            let frame = CloseFrame {
+                code: close_code::AWAY,
+                reason: "Server shutting down".into(),
+            };
+            let _ = socket.send(Message::Close(Some(frame))).await;
+        }
         debug!("realtime connection closed");
     })
 }

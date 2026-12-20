@@ -20452,6 +20452,51 @@ async fn realtime_closes_a_connection_made_during_shutdown() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn realtime_closes_open_connections_when_the_server_drains() {
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (state, engine_task) =
+        test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
+    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    // One connection is idle and one has a transcription in progress.
+    let mut idle = realtime_client(Arc::clone(&state)).await;
+    let mut busy = realtime_client(Arc::clone(&state)).await;
+    for event in [
+        json!({"type": "session.update", "model": "Qwen/Qwen1.5-0.5B-Chat"}),
+        json!({"type": "input_audio_buffer.commit"}),
+    ] {
+        busy.send(Message::Text(event.to_string().into())).await.unwrap();
+    }
+    for client in [&mut idle, &mut busy] {
+        let Some(Ok(Message::Text(_))) = client.next().await else {
+            panic!("no session.created");
+        };
+    }
+
+    let held = Arc::strong_count(&state);
+    state.draining().cancel();
+
+    for client in [&mut idle, &mut busy] {
+        let Some(Ok(Message::Close(Some(frame)))) = client.next().await else {
+            panic!("the server did not close the connection");
+        };
+        assert_eq!(
+            (u16::from(frame.code), frame.reason.as_str()),
+            (1001, "Server shutting down")
+        );
+    }
+    // Neither connection keeps the state, so the server can shut its
+    // engine client down.
+    while Arc::strong_count(&state) > held - 2 {
+        tokio::task::yield_now().await;
+    }
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn realtime_is_not_served_without_a_realtime_model() {
     let (app, engine_task) = test_app().await;
     let request = Request::get("/v1/realtime").body(Body::empty()).unwrap();
