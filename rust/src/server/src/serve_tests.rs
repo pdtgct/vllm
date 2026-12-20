@@ -221,6 +221,52 @@ async fn provided_llm_is_served_and_shut_down() {
     assert!(shut_down.load(Ordering::SeqCst));
 }
 
+/// An extension reaches the server's `Llm` through its handle, and the `Llm`
+/// is shut down only after a handle kept outside the router is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let config = server_config(model_dir.path(), &socket);
+    let (llm, shut_down) = TestLlm::tracked();
+    let shutdown = CancellationToken::new();
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .router_extension_with_server(move |router, server| {
+                let _ = kept_tx.send(server.clone());
+                router.route(
+                    "/extension",
+                    axum::routing::get(move || async move {
+                        assert_eq!(server.served_model_names(), ["test-model"]);
+                        assert_eq!(server.llm().info().max_model_len, 4096);
+                        axum::http::StatusCode::IM_A_TEAPOT
+                    }),
+                )
+            })
+            .serve(shutdown.clone()),
+    );
+
+    assert_eq!(
+        status_over_unix(&socket, "GET", "/extension", "").await,
+        418
+    );
+    let kept = kept_rx.await.expect("the extension ran");
+
+    shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!shut_down.load(Ordering::SeqCst));
+    assert!(!server.is_finished());
+    drop(kept);
+    server.await.expect("join server").expect("serve");
+    assert!(shut_down.load(Ordering::SeqCst));
+}
+
 /// Requests in flight when the engine dies get their error response before the
 /// server exits, even under `--shutdown-timeout 0`.
 #[tokio::test]

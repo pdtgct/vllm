@@ -342,7 +342,29 @@ async fn connect_engine_core(
 }
 
 /// Extra routes merged into the finalized vLLM router.
-type RouterExtension = Box<dyn FnOnce(Router) -> Router + Send>;
+type RouterExtension = Box<dyn FnOnce(Router, ServerHandle) -> Router + Send>;
+
+/// What a router extension may use of the running server.
+///
+/// After serving, the server shuts the [`Llm`] down once every handle is
+/// dropped, waiting until the shutdown deadline. An extension that keeps a
+/// handle outside the router, such as a listener of its own, drops it when its
+/// work has drained.
+#[derive(Clone)]
+pub struct ServerHandle(Arc<AppState>);
+
+impl ServerHandle {
+    /// The [`Llm`] the vLLM routes serve from. An extension that needs
+    /// engine-core specifics downcasts it to [`EngineCoreLlm`].
+    pub fn llm(&self) -> &dyn Llm {
+        self.0.llm()
+    }
+
+    /// The names the model is served under, the primary name first.
+    pub fn served_model_names(&self) -> &[String] {
+        self.0.served_model_names()
+    }
+}
 
 /// Where the server's [`Llm`] comes from.
 #[allow(
@@ -384,7 +406,7 @@ impl Server {
             config,
             llm,
             registry,
-            extend_router: Box::new(|router| router),
+            extend_router: Box::new(|router, _server| router),
             mm_processor_cache: None,
         }
     }
@@ -399,8 +421,17 @@ impl Server {
     /// The extension receives the finalized vLLM router and can merge additional
     /// routes before the server starts accepting requests.
     pub fn router_extension(
-        mut self,
+        self,
         extend_router: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
+        self.router_extension_with_server(|router, _server| extend_router(router))
+    }
+
+    /// Like [`Self::router_extension`], for an extension that drives the
+    /// server's [`Llm`]: it also receives a [`ServerHandle`].
+    pub fn router_extension_with_server(
+        mut self,
+        extend_router: impl FnOnce(Router, ServerHandle) -> Router + Send + 'static,
     ) -> Self {
         self.extend_router = Box::new(extend_router);
         self
@@ -460,7 +491,7 @@ async fn serve(
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
-    let mut app = extend_router(build_router(state.clone()));
+    let mut app = extend_router(build_router(state.clone()), ServerHandle(state.clone()));
     if let Some(root_path) = config.root_path.clone() {
         app = routes::with_root_path(app, root_path);
     }
