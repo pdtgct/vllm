@@ -478,10 +478,11 @@ impl Server {
     }
 
     /// Run `task` beside the server, from before it loads the model, for an
-    /// extension with a listener of its own. A task that fails or panics
-    /// shuts the server down and its error is the result of
-    /// [`Server::serve`], unless the server itself failed. A task still
-    /// running when the server has shut down is aborted.
+    /// extension with a listener of its own. A task that fails shuts the
+    /// server down and its error is the result of [`Server::serve`], unless
+    /// the server itself failed. So does one that panics, in a build that
+    /// unwinds; `vllm-rs` itself aborts on a panic. A task still running
+    /// when the server has shut down is aborted.
     pub fn task(mut self, task: impl Future<Output = Result<()>> + Send + 'static) -> Self {
         self.tasks.push(Box::pin(task));
         self
@@ -543,7 +544,12 @@ impl Server {
             self.realtime_model,
         )
         .await;
-        drop(tasks);
+        // A task may be recording its failure: each has ended before the
+        // failure is read.
+        for mut task in tasks {
+            task.abort();
+            let _ = (&mut task).await;
+        }
         let failure = failure.lock().expect("no holder panics").take();
         match (served, failure) {
             (Ok(()), Some(failure)) => Err(failure),
