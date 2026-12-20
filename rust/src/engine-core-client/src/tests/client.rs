@@ -1821,6 +1821,65 @@ async fn dropping_a_live_stream_triggers_abort() {
     client.shutdown().await.unwrap();
 }
 
+/// An engine that outlives the client must not keep the request. On one
+/// thread the abort loop cannot run between the drop and the shutdown.
+#[tokio::test]
+async fn a_stream_dropped_just_before_shutdown_is_still_aborted() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-drop-shutdown".to_vec();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                assert_eq!(add[0].as_ref(), &[0x00]);
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output("req-1", vec![99], None)],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+
+                let abort =
+                    timeout(Duration::from_secs(1), recv_engine_message(dealer)).await.unwrap();
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+                let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+                assert_eq!(aborted_ids, vec!["req-1".to_string()]);
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            0,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let mut stream = client.call(sample_request()).await.unwrap().into_outputs();
+    let first = timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap().unwrap();
+    assert_eq!(first.new_token_ids, vec![99]);
+    drop(stream);
+    // The shutdown delivers the queued abort before it closes the client.
+    client.shutdown().await.unwrap();
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+}
+
 #[tokio::test]
 async fn dropping_multiple_live_streams_aborts_all_in_a_burst() {
     init_tracing();

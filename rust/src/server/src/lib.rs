@@ -384,7 +384,9 @@ impl ServerHandle {
     /// [`Self::draining`] is cancelled.
     pub fn lease(&self) -> Option<ServerLease> {
         let state = self.state.upgrade()?;
-        state.lease_taken().then_some(ServerLease { state })
+        // Not `then_some`: a lease that was never counted must not be built
+        // and dropped.
+        state.lease_taken().then(|| ServerLease { state })
     }
 
     /// Cancelled when the server begins to shut down, whatever the cause:

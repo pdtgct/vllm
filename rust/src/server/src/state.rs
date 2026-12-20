@@ -152,6 +152,12 @@ impl AppState {
         self.closed.load(Ordering::Relaxed)
     }
 
+    /// The leases held now.
+    #[cfg(test)]
+    pub(crate) fn extension_leases(&self) -> usize {
+        self.extension_leases.load(Ordering::Relaxed)
+    }
+
     /// Count one [`crate::ServerLease`] returned.
     pub(crate) fn lease_returned(&self) {
         self.extension_leases.fetch_sub(1, Ordering::Relaxed);

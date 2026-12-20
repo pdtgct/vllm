@@ -323,6 +323,8 @@ async fn a_lease_held_past_the_deadline_closes_the_handle() {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("authorization", "Bearer secret".parse().unwrap());
     assert!(!kept.is_authorized(&headers));
+    // A refused lease is not counted as returned.
+    assert_eq!(lease.state.extension_leases(), 1);
 }
 
 /// A model with a capability that needs routes is refused at startup, also by

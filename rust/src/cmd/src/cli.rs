@@ -936,7 +936,10 @@ pub struct SharedRuntimeArgs {
 
     /// What the engine's model implements beyond text generation, set by
     /// the Python launcher from the model class. Startup fails for a
-    /// capability that needs routes this frontend does not serve.
+    /// capability that needs routes this frontend does not serve. The
+    /// native `serve` command has no launcher to set it and does not run an
+    /// extension's server callback, so there a model's capabilities are
+    /// unknown and an extension's routes are absent.
     #[arg(long, hide = true, value_enum, num_args = 0..)]
     #[serde(default)]
     pub model_capabilities: Vec<ModelCapabilityArg>,

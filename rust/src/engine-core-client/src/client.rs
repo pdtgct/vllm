@@ -1368,6 +1368,9 @@ impl EngineCoreClient {
 
     /// Shut down local client tasks and close transport state.
     pub async fn shutdown(self) -> Result<()> {
+        /// How long the shutdown waits for queued aborts to reach the engine.
+        const ABORT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
+
         let Self {
             inner,
             abort_tx,
@@ -1384,18 +1387,22 @@ impl EngineCoreClient {
         } = self;
 
         info!("shutting down engine-core client");
-        inner.shutdown();
+        // Deliver the aborts of streams dropped just before the shutdown: an
+        // engine that outlives this client would otherwise keep them. The
+        // abort loop ends once every stream has dropped its sender.
         drop(abort_tx);
+        let mut abort_task = abort_task;
+        let aborts_delivered =
+            tokio::time::timeout(ABORT_DELIVERY_TIMEOUT, &mut abort_task).await.is_ok();
+        inner.shutdown();
 
         // Abort all client tasks first, then await them.
         // Note the aborting orders here.
-        let mut tasks = vec![
-            readiness_task,
-            abort_task,
-            dispatcher_task,
-            output_task,
-            input_watch_task,
-        ];
+        let mut tasks = vec![readiness_task];
+        if !aborts_delivered {
+            tasks.push(abort_task);
+        }
+        tasks.extend([dispatcher_task, output_task, input_watch_task]);
         tasks.extend(coordinator_task);
         tasks.extend(coordinator_output_task);
         tasks.extend(kv_event_relays.into_tasks());
