@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
         structured_outputs_backend: StructuredOutputBackend::default(),
         renderer: RendererSelection::Auto,
         language_model_only: false,
+        transcription_model: false,
         chat_template: None,
         decisions_read_strategy: None,
         default_chat_template_kwargs: None,

@@ -144,8 +144,6 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
         return "grpc"
     if facts.runner_type != "generate":
         return f"runner-{facts.runner_type}"
-    if facts.supports_transcription:
-        return "transcription-model"
     if any(name.startswith("SAGEMAKER_") for name in os.environ):
         return "sagemaker"
     if plugins := _third_party_plugins(ENDPOINT_PLUGINS_GROUP):

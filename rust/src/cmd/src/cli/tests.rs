@@ -466,6 +466,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         max_n_sequences: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
+                        transcription_model: false,
                         served_model_name: [],
                         allowed_origins: JsonStringList(
                             [],
@@ -1314,6 +1315,33 @@ fn queue_limits_reach_frontend_config() {
             max_num_queued_tokens: Some(8192),
         }
     );
+}
+
+#[test]
+fn transcription_model_reaches_frontend_config() {
+    let parse = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        args.into_config().unwrap().server.transcription_model
+    };
+    assert!(parse(
+        r#"{"model_tag":"openai/whisper-tiny","transcription_model":true}"#
+    ));
+    assert!(!parse(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
 }
 
 #[test]
@@ -4439,6 +4467,7 @@ fn serve_args_accept_handshake_aliases() {
                         max_n_sequences: None,
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
+                        transcription_model: false,
                         served_model_name: [],
                         allowed_origins: JsonStringList(
                             [],
@@ -4708,6 +4737,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 structured_outputs_backend: Xgrammar,
                 renderer: Auto,
                 language_model_only: false,
+                transcription_model: false,
                 chat_template: None,
                 decisions_read_strategy: None,
                 default_chat_template_kwargs: None,
@@ -4874,6 +4904,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 structured_outputs_backend: Xgrammar,
                 renderer: Auto,
                 language_model_only: false,
+                transcription_model: false,
                 chat_template: None,
                 decisions_read_strategy: None,
                 default_chat_template_kwargs: None,
@@ -5146,6 +5177,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 structured_outputs_backend: Xgrammar,
                 renderer: Auto,
                 language_model_only: false,
+                transcription_model: false,
                 chat_template: None,
                 decisions_read_strategy: None,
                 default_chat_template_kwargs: None,

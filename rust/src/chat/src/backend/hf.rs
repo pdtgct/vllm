@@ -46,6 +46,9 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
+        if options.transcription_model && !registry.multimodal.serves_speech(model_type) {
+            return Err(Error::TranscriptionModelUnsupported { model_id });
+        }
         let multimodal_model_info = if options.language_model_only {
             None
         } else {
@@ -345,6 +348,7 @@ mod tests {
                 // These fixtures are text configs; a spec-backed model type
                 // (e.g. `kimi_k31`) would otherwise need its media tokens.
                 language_model_only: true,
+                transcription_model: false,
                 chat_template_content_format: Default::default(),
                 chat_template: chat_template.map(str::to_string),
                 trust_request_chat_template: false,
@@ -976,6 +980,54 @@ mod tests {
         .err()
         .expect("invalid preprocessor config should fail without language_model_only");
         assert!(error.to_string().contains("failed to parse preprocessor_config.json"));
+    }
+
+    /// Load a checkpoint with an audio preprocessor config and no multimodal
+    /// spec, and report whether chat takes media for it.
+    fn load_speech_checkpoint(
+        transcription_model: bool,
+        registry: &crate::registry::ModelRegistry,
+    ) -> crate::Result<bool> {
+        let mut files = resolved_files(
+            r#"{"model_type":"test_speech"}"#,
+            r#"{"chat_template":"{{ messages[0].content }}"}"#,
+        );
+        let preprocessor_config_path =
+            files.config_path.as_ref().unwrap().with_file_name("preprocessor_config.json");
+        write_json(&preprocessor_config_path, r#"{"sampling_rate":16000}"#);
+        files.preprocessor_config_path = Some(preprocessor_config_path);
+        HfChatBackend::from_resolved_model_files(
+            files,
+            "test-model".to_string(),
+            LoadModelBackendsOptions {
+                transcription_model,
+                ..Default::default()
+            },
+            test_tokenizer(),
+            registry,
+        )
+        .map(|backend| backend.multimodal_model_info().is_some())
+    }
+
+    #[test]
+    fn speech_model_loads_only_when_registered() {
+        let mut registry = crate::registry::builtin();
+        let unregistered = [false, true].map(|transcription_model| {
+            load_speech_checkpoint(transcription_model, &registry)
+                .unwrap_err()
+                .to_report_string()
+        });
+        expect_test::expect![[r#"
+            [
+                "the Rust frontend cannot serve multimodal input for model `test-model` (model_type `test_speech`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend",
+                "the Rust frontend does not serve speech-to-text for model `test-model`; set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend",
+            ]
+        "#]].assert_debug_eq(&unregistered);
+
+        registry.multimodal.register_speech_model("test_speech");
+        // Chat takes no media for it, whatever the launcher resolved.
+        assert!(!load_speech_checkpoint(false, &registry).unwrap());
+        assert!(!load_speech_checkpoint(true, &registry).unwrap());
     }
 
     #[test]

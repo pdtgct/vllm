@@ -164,6 +164,7 @@ async fn prepare(
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
+            transcription_model: config.transcription_model,
             chat_template: config.chat_template.clone(),
             trust_request_chat_template: config.trust_request_chat_template,
             chat_template_content_format: config.chat_template_content_format,

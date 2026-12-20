@@ -616,6 +616,9 @@ impl MultimodalModelInfo {
         };
 
         let Some(model_spec) = context.resolve_model_spec(registry) else {
+            if context.model_type.as_deref().is_some_and(|ty| registry.serves_speech(ty)) {
+                return Ok(None);
+            }
             // Every limit at 0 is Python's `--language-model-only`.
             let media_disabled = [MmModality::Image, MmModality::Video, MmModality::Audio]
                 .into_iter()

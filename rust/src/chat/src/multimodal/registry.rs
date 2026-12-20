@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
@@ -20,6 +20,9 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Config `model_type`s of speech models this frontend serves on routes
+    /// of its own.
+    speech_models: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -53,6 +56,19 @@ impl MultimodalRegistry {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
         self
+    }
+
+    /// Serve a checkpoint whose config `model_type` is `model_type` as a
+    /// speech model: its audio enters through routes this frontend adds for
+    /// it, so chat takes no media for it and needs no spec.
+    pub fn register_speech_model(&mut self, model_type: &str) -> &mut Self {
+        self.speech_models.insert(model_type.to_string());
+        self
+    }
+
+    /// Whether [`Self::register_speech_model`] named `model_type`.
+    pub(crate) fn serves_speech(&self, model_type: &str) -> bool {
+        self.speech_models.contains(model_type)
     }
 
     /// Resolve the model processor spec for one loaded model: a registered

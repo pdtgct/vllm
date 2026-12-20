@@ -933,6 +933,13 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub decisions_read_strategy: Option<DecisionsReadStrategyArg>,
 
+    /// Whether the engine's model implements speech-to-text, set by the
+    /// Python launcher. Startup fails unless a registered speech model
+    /// serves it.
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub transcription_model: bool,
+
     /// The model name(s) used in the API. If multiple names are provided, the
     /// server will respond to any of the provided names. The model name in the
     /// model field of a response will be the first name in this list. If not
@@ -1205,6 +1212,7 @@ impl SharedRuntimeArgs {
             structured_outputs_backend: self.structured_outputs_backend(),
             renderer: self.renderer.clone(),
             language_model_only: self.language_model_only,
+            transcription_model: self.transcription_model,
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),

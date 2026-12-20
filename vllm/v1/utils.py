@@ -371,6 +371,11 @@ def rust_frontend_args(
     if (strategy := _decisions_read_strategy(model_config)) is not None:
         args_dict["decisions_read_strategy"] = strategy
 
+    # The Rust frontend serves speech-to-text only for a model its registry
+    # names, and refuses any other.
+    if model_config is not None and model_config._model_info.supports_transcription:
+        args_dict["transcription_model"] = True
+
     # Object storage models (s3://, gs://, az://) have their config and
     # tokenizer pulled into a local directory, which the Rust frontend can
     # read; it can't read the object storage URI. Keep serving the URI as

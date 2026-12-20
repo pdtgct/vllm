@@ -405,6 +405,9 @@ pub struct ServerConfig {
     /// Disable frontend-side multimodal preprocessing and render the model as
     /// language-only.
     pub language_model_only: bool,
+    /// Whether the engine's model implements speech-to-text, as the Python
+    /// launcher resolved it.
+    pub transcription_model: bool,
     /// Server-default chat template override, as a file path or inline
     /// template.
     pub chat_template: Option<String>,

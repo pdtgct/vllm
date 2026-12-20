@@ -96,6 +96,7 @@ def stub(monkeypatch):
         # repeats.
         ("1", [], TEXT, "unreached", FrontendDecision("rust", "forced")),
         ("1", [], MULTIMODAL, "unreached", FrontendDecision("rust", "forced")),
+        ("1", [], TRANSCRIPTION, "unreached", FrontendDecision("rust", "forced")),
         # Forced Rust states no reason, even for an input that requires it.
         (
             "1",
@@ -114,6 +115,15 @@ def stub(monkeypatch):
             FrontendDecision("python", "auto", UNSUPPORTED),
         ),
         ("auto", [], TEXT, BROKEN, BROKEN_DECISION),
+        # Only the binary knows which speech models it serves.
+        ("auto", [], TRANSCRIPTION, SUPPORTED, FrontendDecision("rust", "auto")),
+        (
+            "auto",
+            [],
+            TRANSCRIPTION,
+            UNSUPPORTED,
+            FrontendDecision("python", "auto", UNSUPPORTED),
+        ),
         # Rule 2: what Rust never reads.
         (
             "auto",
@@ -128,13 +138,6 @@ def stub(monkeypatch):
             POOLING,
             "unreached",
             FrontendDecision("python", "auto", "runner-pooling"),
-        ),
-        (
-            "auto",
-            [],
-            TRANSCRIPTION,
-            "unreached",
-            FrontendDecision("python", "auto", "transcription-model"),
         ),
         # Rule 3: the rollout scope.
         (
@@ -193,11 +196,9 @@ def test_resolve_frontend(stub, env, argv, facts, dry_run, expected):
     ("env", "argv", "facts"),
     [
         ("1", [], POOLING),
-        ("1", [], TRANSCRIPTION),
         ("1", ["--grpc"], TEXT),
         ("auto", ["--grpc-port", "50051"], POOLING),
         ("auto", ["--grpc"], RUST_ONLY),
-        ("auto", [], dataclasses.replace(RUST_ONLY, supports_transcription=True)),
     ],
 )
 def test_forced_or_required_rust_refuses_python_only_feature(stub, env, argv, facts):
