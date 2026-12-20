@@ -5253,6 +5253,112 @@ async fn state_stream_stays_open_until_the_terminal_output() {
     client.shutdown().await.unwrap();
 }
 
+/// A caller that stops waiting for an admission does not orphan the stream:
+/// the abort is sent only after the engine has answered the admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_state_stream_admission_is_aborted_after_it_is_answered() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-state-stream-cancel".to_vec(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let (call_id, _) = recv_admit_stream(dealer).await;
+                admitted_tx.send(()).unwrap();
+                // Nothing follows while the admission is unanswered.
+                let early = timeout(Duration::from_millis(200), recv_engine_message(dealer));
+                assert!(
+                    early.await.is_err(),
+                    "a message preceded the admission reply"
+                );
+                send_admission_reply(push, call_id, None).await;
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            5,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    {
+        let opening = client.open_stream(sample_request_with_id("stream-1"));
+        tokio::pin!(opening);
+        tokio::select! {
+            biased;
+            _ = &mut opening => panic!("the admission was not answered yet"),
+            admitted = admitted_rx => admitted.unwrap(),
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
+/// A client abort ends a persistent-state stream with its abort output, not
+/// with a closed-stream error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aborted_state_stream_ends_with_the_abort_output() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-state-stream-abort".to_vec(),
+        |dealer, push| {
+            Box::pin(async move {
+                let (call_id, _) = recv_admit_stream(dealer).await;
+                send_admission_reply(push, call_id, None).await;
+                let abort = recv_engine_message(dealer).await;
+                assert_eq!(abort[0].as_ref(), &[0x01]);
+            })
+        },
+    );
+
+    let client = connect_client_with_ipc(
+        handshake_test_config(
+            handshake_address,
+            1,
+            "test-model",
+            Duration::from_secs(2),
+            5,
+            None,
+        ),
+        &ipc,
+    )
+    .await;
+
+    let (_input, mut outputs) =
+        client.open_stream(sample_request_with_id("stream-1")).await.unwrap();
+    client.abort(&["stream-1".to_string()]).await.unwrap();
+    let last = outputs.next().await.unwrap().unwrap();
+    assert_eq!(
+        (last.last().finish_reason, last.last().terminal),
+        (Some(EngineCoreFinishReason::Abort), true)
+    );
+    assert!(outputs.next().await.is_none());
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    client.shutdown().await.unwrap();
+}
+
 /// A refused admission returns the engine's reason and leaves nothing
 /// registered, so the id is free again and no abort is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

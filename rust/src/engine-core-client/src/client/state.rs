@@ -404,6 +404,8 @@ impl RequestRegistry {
                 output: EngineCoreOutput {
                     request_id: request_id.clone(),
                     finish_reason: Some(EngineCoreFinishReason::Abort),
+                    // The abort ends a persistent-state stream too.
+                    terminal: true,
                     ..EngineCoreOutput::default()
                 },
             };

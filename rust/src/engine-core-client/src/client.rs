@@ -17,7 +17,7 @@ use tracing::{debug, info, trace};
 use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop};
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
-use crate::error::{Error, Result, bail_invalid_client_config};
+use crate::error::{Error, Result, bail_invalid_client_config, client_closed};
 use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::EngineSleepState;
 use crate::prompt_block_hasher::PromptBlockHasher;
@@ -907,22 +907,40 @@ impl EngineCoreClient {
         )
         .hold_as_state_stream();
 
-        let refusal: Option<String> = (self.inner)
-            .call_utility_on(
-                std::slice::from_ref(&engine_id),
-                "admit_stream",
-                (admission,),
-                None,
-            )
-            .await?
-            .pop()
-            .expect("one result per engine");
-        if let Some(reason) = refusal {
+        // The admission runs in a task that owns the stream. A caller that
+        // stops waiting drops the stream only once the engine has answered,
+        // so the abort follows the admission and finds the stream.
+        let inner = self.inner.clone();
+        let admitted_engine = engine_id.clone();
+        let admitting = self.inner.runtime_handle().spawn(async move {
+            let refusal: Option<String> = inner
+                .call_utility_on(
+                    std::slice::from_ref(&admitted_engine),
+                    "admit_stream",
+                    (admission,),
+                    None,
+                )
+                .await?
+                .pop()
+                .expect("one result per engine");
+            let Some(reason) = refusal else {
+                return Ok(stream);
+            };
             // The engine holds nothing to abort.
-            self.inner.rollback_request(&request_id);
+            let request_id = stream.request_id().to_string();
+            inner.rollback_request(&request_id);
             stream.discard();
-            return Err(Error::StreamRefused { request_id, reason });
-        }
+            Err(Error::StreamRefused { request_id, reason })
+        });
+        let stream = match admitting.await {
+            Ok(admitted) => admitted?,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => {
+                return Err(client_closed!(
+                    "engine-core client shut down during the admission of stream `{request_id}`"
+                ));
+            }
+        };
 
         let input = EngineCoreStreamInput {
             inner: self.inner.clone(),
