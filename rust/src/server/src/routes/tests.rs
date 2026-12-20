@@ -20211,3 +20211,233 @@ mod beam_search {
         engine_task.abort_and_join().await;
     }
 }
+
+/// A realtime model that answers each audio chunk with its sample count.
+struct CountingRealtimeModel;
+
+struct CountingTranscription;
+
+#[async_trait::async_trait]
+impl crate::RealtimeModel for CountingRealtimeModel {
+    fn validate_language(
+        &self,
+        language: Option<&str>,
+    ) -> Result<Option<String>, crate::RealtimeError> {
+        match language {
+            None | Some("en") => Ok(language.map(str::to_owned)),
+            Some(other) => Err(crate::RealtimeError::new(format!(
+                "Unsupported language: {other}"
+            ))),
+        }
+    }
+
+    async fn open(
+        &self,
+        _language: Option<&str>,
+        prompt: &str,
+    ) -> Result<Box<dyn crate::RealtimeTranscription>, crate::RealtimeError> {
+        if !prompt.is_empty() {
+            return Err(crate::RealtimeError::new(
+                "prompt is not supported for this model",
+            ));
+        }
+        Ok(Box::new(CountingTranscription))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::RealtimeTranscription for CountingTranscription {
+    async fn feed(&mut self, samples: &[f32]) -> Result<crate::RealtimeText, crate::RealtimeError> {
+        Ok(crate::RealtimeText {
+            text: format!(" {}", samples.len()),
+            // A single sample is audio the model answers with no token.
+            tokens: usize::from(samples.len() > 1),
+        })
+    }
+
+    async fn finish(self: Box<Self>) -> Result<crate::RealtimeEnd, crate::RealtimeError> {
+        Ok(crate::RealtimeEnd {
+            last: crate::RealtimeText {
+                text: ".".to_owned(),
+                tokens: 1,
+            },
+            prompt_tokens: 1,
+        })
+    }
+}
+
+type RealtimeClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serve `state`'s router on a loopback port and connect to `/v1/realtime`.
+async fn realtime_client(state: Arc<AppState>) -> RealtimeClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/realtime", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+    tokio_tungstenite::connect_async(url).await.expect("connect").0
+}
+
+/// Send `events` and return the server's events up to and including the
+/// `count`-th, with the session's id and time fixed.
+async fn realtime_exchange(
+    client: &mut RealtimeClient,
+    events: &[serde_json::Value],
+    count: usize,
+) -> Vec<String> {
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    for event in events {
+        // A string is sent as it is, to send text that is not JSON.
+        let text = event.as_str().map_or_else(|| event.to_string(), str::to_owned);
+        client.send(Message::text(text)).await.unwrap();
+    }
+    let mut received = Vec::new();
+    while received.len() < count {
+        let message = client.next().await.expect("an event").unwrap();
+        let mut event: serde_json::Value =
+            serde_json::from_str(message.to_text().unwrap()).unwrap();
+        if event["type"] == "session.created" {
+            assert!(event["id"].as_str().unwrap().starts_with("sess-"));
+            event["id"] = "<id>".into();
+            event["created"] = 0.into();
+        }
+        received.push(event.to_string());
+    }
+    received
+}
+
+fn pcm16_base64(samples: usize) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(vec![0u8; samples * 2])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn realtime_transcribes_the_audio_between_commits() {
+    let (state, engine_task) =
+        test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
+    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    let mut client = realtime_client(state).await;
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    let append =
+        |samples| json!({"type": "input_audio_buffer.append", "audio": pcm16_base64(samples)});
+    let commit = json!({"type": "input_audio_buffer.commit"});
+    let last = json!({"type": "input_audio_buffer.commit", "final": true});
+
+    let refused = realtime_exchange(
+        &mut client,
+        &[
+            json!("{not json"),
+            json!({"type": "response.create"}),
+            commit.clone(),
+            json!({"type": "session.update"}),
+            json!({"type": "session.update", "model": "other"}),
+            json!({"type": "session.update", "model": model, "language": "xx"}),
+            json!({"type": "input_audio_buffer.append", "audio": "!"}),
+            json!({"type": "input_audio_buffer.append", "audio": ""}),
+            json!({"type": "input_audio_buffer.append"}),
+        ],
+        10,
+    )
+    .await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"session.created\",\"id\":\"<id>\",\"created\":0}",
+            "{\"type\":\"error\",\"error\":\"Invalid JSON\",\"code\":\"invalid_json\"}",
+            "{\"type\":\"error\",\"error\":\"Unknown event type: response.create\",\"code\":\"unknown_event\"}",
+            "{\"type\":\"error\",\"error\":\"Model not validated. Make sure to validate the model by sending a session.update event.\",\"code\":\"model_not_validated\"}",
+            "{\"type\":\"error\",\"error\":\"Missing required field: model\",\"code\":\"invalid_event\"}",
+            "{\"type\":\"error\",\"error\":\"The model `other` does not exist.\",\"code\":\"model_not_found\"}",
+            "{\"type\":\"error\",\"error\":\"Unsupported language: xx\",\"code\":\"invalid_language\"}",
+            "{\"type\":\"error\",\"error\":\"Invalid audio data\",\"code\":\"invalid_audio\"}",
+            "{\"type\":\"error\",\"error\":\"Invalid audio data\",\"code\":\"invalid_audio\"}",
+            "{\"type\":\"error\",\"error\":\"missing field `audio`\",\"code\":\"processing_error\"}",
+        ]
+    "#]].assert_debug_eq(&refused);
+
+    // Audio sent before the commit waits for it; a second commit is ignored
+    // while the transcription runs; one sample brings no token and no delta.
+    let transcribed = realtime_exchange(
+        &mut client,
+        &[
+            json!({"type": "session.update", "model": model, "language": "en"}),
+            append(160),
+            commit.clone(),
+            commit.clone(),
+            append(1),
+            append(320),
+            last.clone(),
+        ],
+        4,
+    )
+    .await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"transcription.delta\",\"delta\":\" 160\"}",
+            "{\"type\":\"transcription.delta\",\"delta\":\" 320\"}",
+            "{\"type\":\"transcription.delta\",\"delta\":\".\"}",
+            "{\"type\":\"transcription.done\",\"text\":\" 160 320.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":4,\"completion_tokens\":3,\"completion_tokens_details\":null}}",
+        ]
+    "#]].assert_debug_eq(&transcribed);
+
+    // The audio's end may come before the commit that starts the
+    // transcription, and a prompt the model refuses fails that commit.
+    let again = realtime_exchange(
+        &mut client,
+        &[
+            append(480),
+            last,
+            commit.clone(),
+            json!({"type": "session.update", "model": model, "prompt": "names"}),
+            commit,
+        ],
+        4,
+    )
+    .await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"transcription.delta\",\"delta\":\" 480\"}",
+            "{\"type\":\"transcription.delta\",\"delta\":\".\"}",
+            "{\"type\":\"transcription.done\",\"text\":\" 480.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":3,\"completion_tokens\":2,\"completion_tokens_details\":null}}",
+            "{\"type\":\"error\",\"error\":\"prompt is not supported for this model\",\"code\":\"processing_error\"}",
+        ]
+    "#]].assert_debug_eq(&again);
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn realtime_closes_a_connection_made_during_shutdown() {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (state, engine_task) =
+        test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
+    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    state.draining().cancel();
+    let mut client = realtime_client(state).await;
+
+    let Some(Ok(Message::Close(Some(frame)))) = client.next().await else {
+        panic!("the server did not close the connection");
+    };
+    assert_eq!(
+        (u16::from(frame.code), frame.reason.as_str()),
+        (1001, "Server shutting down")
+    );
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn realtime_is_not_served_without_a_realtime_model() {
+    let (app, engine_task) = test_app().await;
+    let request = Request::get("/v1/realtime").body(Body::empty()).unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    engine_task.abort_and_join().await;
+}

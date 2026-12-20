@@ -22,6 +22,7 @@ use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
 use crate::model_names::ServedModelNames;
+use crate::realtime::RealtimeModel;
 use crate::routes::decisions::NextTokenReads;
 use crate::runtime::build_request_runtime;
 use crate::server_info::{ServerInfoConfigFormat, ServerInfoSnapshot};
@@ -74,6 +75,8 @@ pub struct AppState {
     ready_checks: Vec<ReadyCheck>,
     /// Cancelled when the server begins shutting down.
     draining: CancellationToken,
+    /// The model `/v1/realtime` transcribes with, when it is served.
+    realtime_model: Option<Arc<dyn RealtimeModel>>,
 }
 
 /// Whether one extension of the frontend is ready to serve.
@@ -111,7 +114,18 @@ impl AppState {
             decisions: None,
             ready_checks: Vec::new(),
             draining: CancellationToken::new(),
+            realtime_model: None,
         }
+    }
+
+    /// Serve `/v1/realtime` with this model.
+    pub(crate) fn with_realtime_model(mut self, model: Option<Arc<dyn RealtimeModel>>) -> Self {
+        self.realtime_model = model;
+        self
+    }
+
+    pub(crate) fn realtime_model(&self) -> Option<&Arc<dyn RealtimeModel>> {
+        self.realtime_model.as_ref()
     }
 
     /// Require these checks for `/ready`.

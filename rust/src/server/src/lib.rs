@@ -12,6 +12,7 @@ mod lora;
 mod middleware;
 mod mm_wire;
 mod model_names;
+mod realtime;
 mod render;
 mod routes;
 mod runtime;
@@ -43,6 +44,9 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+pub use realtime::{
+    RealtimeEnd, RealtimeError, RealtimeModel, RealtimeText, RealtimeTranscription,
+};
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -192,6 +196,7 @@ async fn build_state(
     backends: LoadedModelBackends,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     ready_checks: Vec<ReadyCheck>,
+    realtime_model: Option<Arc<dyn RealtimeModel>>,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
@@ -259,7 +264,8 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions)
-        .with_ready_checks(ready_checks);
+        .with_ready_checks(ready_checks)
+        .with_realtime_model(realtime_model);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -406,6 +412,7 @@ pub struct Server {
     registry: ModelRegistry,
     extend_router: RouterExtension,
     ready_checks: Vec<ReadyCheck>,
+    realtime_model: Option<Arc<dyn RealtimeModel>>,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
@@ -419,6 +426,7 @@ impl Server {
             registry,
             extend_router: Box::new(|router, _server| router),
             ready_checks: Vec::new(),
+            realtime_model: None,
             mm_processor_cache: None,
         }
     }
@@ -457,6 +465,14 @@ impl Server {
         self
     }
 
+    /// Serve `/v1/realtime` with `model`. The Python frontend serves the
+    /// route for a model class that supports realtime; here the model family
+    /// brings its implementation.
+    pub fn realtime_model(mut self, model: Arc<dyn RealtimeModel>) -> Self {
+        self.realtime_model = Some(model);
+        self
+    }
+
     /// Share a shm multimodal processor cache with the engine's workers, which
     /// must have opened its segment by the end of the engine-core handshake.
     /// Requires [`LlmSource::EngineCore`].
@@ -485,6 +501,7 @@ impl Server {
             shutdown,
             self.extend_router,
             self.ready_checks,
+            self.realtime_model,
         )
         .await
     }
@@ -498,6 +515,7 @@ async fn serve(
     shutdown: CancellationToken,
     extend_router: RouterExtension,
     ready_checks: Vec<ReadyCheck>,
+    realtime_model: Option<Arc<dyn RealtimeModel>>,
 ) -> Result<()> {
     let manages_engine =
         matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
@@ -507,8 +525,15 @@ async fn serve(
     let (server_tls, state) = tokio::select! {
         result = async {
             let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
-            let state =
-                build_state(&config, llm, backends, mm_processor_cache, ready_checks).await?;
+            let state = build_state(
+                &config,
+                llm,
+                backends,
+                mm_processor_cache,
+                ready_checks,
+                realtime_model,
+            )
+            .await?;
             anyhow::Ok((tls, state))
         } => result?,
         _ = shutdown.cancelled() => return Ok(()),

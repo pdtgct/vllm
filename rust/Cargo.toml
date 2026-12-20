@@ -141,6 +141,7 @@ tokio = { version = "1.47.1", features = [
 ] }
 tokio-openssl = "0.6"
 tokio-stream = "0.1"
+tokio-tungstenite = "0.28.0"
 tokio-util = { version = "0.7.18", features = ["rt"] }
 tonic = "0.14.6"
 tonic-build = "0.14.6"

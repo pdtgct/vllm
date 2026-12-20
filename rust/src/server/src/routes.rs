@@ -18,6 +18,7 @@ pub(crate) mod openai;
 mod output_log;
 mod pause;
 mod profile;
+mod realtime;
 pub(super) mod render;
 mod server_info;
 mod sleep;
@@ -186,6 +187,11 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
                 post(move || async move { not_implemented(unsupported.to_owned()) })
             },
         );
+    }
+
+    // Registered, as in Python, only for a model that serves realtime.
+    if state.realtime_model().is_some() {
+        router = router.route("/v1/realtime", get(realtime::realtime));
     }
 
     let scale_out_routes: [(&str, MethodRouter<Arc<AppState>>); 6] = [
