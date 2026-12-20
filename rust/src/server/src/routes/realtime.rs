@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
@@ -104,18 +104,24 @@ pub async fn realtime(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgr
             () = draining.cancelled() => true,
             _ = connection.run() => false,
         };
-        // Dropping the connection aborts a transcription in progress.
-        let Connection { mut socket, .. } = connection;
+        // Dropping the rest of the connection aborts a transcription in
+        // progress and gives up the server's state before the close is sent.
+        let mut socket = connection.into_socket();
         if drained {
             let frame = CloseFrame {
                 code: close_code::AWAY,
                 reason: "Server shutting down".into(),
             };
-            let _ = socket.send(Message::Close(Some(frame))).await;
+            // A client that has stopped reading does not hold the task.
+            let close = socket.send(Message::Close(Some(frame)));
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
         }
         debug!("realtime connection closed");
     })
 }
+
+/// The longest the server waits for a client to take its close frame.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// PCM16 bytes as float32 samples.
 fn decode_audio(audio: &str) -> Option<Vec<f32>> {
@@ -132,6 +138,11 @@ fn decode_audio(audio: &str) -> Option<Vec<f32>> {
 }
 
 impl Connection {
+    /// The socket alone: everything else the connection holds is dropped.
+    fn into_socket(self) -> WebSocket {
+        self.socket
+    }
+
     async fn run(&mut self) -> Result<(), Gone> {
         let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         self.send(&ServerEvent::SessionCreated {

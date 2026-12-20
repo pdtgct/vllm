@@ -24,10 +24,11 @@ mod tls;
 mod utils;
 
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -39,6 +40,7 @@ pub use config::{
     HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
+use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -57,7 +59,7 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
-use tracing::{info, trace, warn};
+use tracing::{error, info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{ChatLlm, LoadModelBackendsOptions, LoadedModelBackends, load_model_backends};
 pub use vllm_chat::{
@@ -476,9 +478,10 @@ impl Server {
     }
 
     /// Run `task` beside the server, from before it loads the model, for an
-    /// extension with a listener of its own. A task that fails shuts the
-    /// server down and its error is the result of [`Server::serve`]. A task
-    /// still running when the server has shut down is aborted.
+    /// extension with a listener of its own. A task that fails or panics
+    /// shuts the server down and its error is the result of
+    /// [`Server::serve`], unless the server itself failed. A task still
+    /// running when the server has shut down is aborted.
     pub fn task(mut self, task: impl Future<Output = Result<()>> + Send + 'static) -> Self {
         self.tasks.push(Box::pin(task));
         self
@@ -517,10 +520,15 @@ impl Server {
             .map(|task| {
                 let (failure, shutdown) = (Arc::clone(&failure), shutdown.clone());
                 AbortOnDropHandle::new(tokio::spawn(async move {
-                    if let Err(error) = task.await {
-                        failure.lock().expect("no holder panics").get_or_insert(error);
-                        shutdown.cancel();
-                    }
+                    let error = match AssertUnwindSafe(task).catch_unwind().await {
+                        Ok(Ok(())) => return,
+                        Ok(Err(error)) => error,
+                        Err(_) => anyhow!("a server task panicked"),
+                    };
+                    // Recorded before the shutdown begins, so the server
+                    // cannot end without it.
+                    failure.lock().expect("no holder panics").get_or_insert(error);
+                    shutdown.cancel();
                 }))
             })
             .collect();
@@ -537,7 +545,14 @@ impl Server {
         .await;
         drop(tasks);
         let failure = failure.lock().expect("no holder panics").take();
-        served.and(failure.map_or(Ok(()), Err))
+        match (served, failure) {
+            (Ok(()), Some(failure)) => Err(failure),
+            (Err(error), Some(failure)) => {
+                error!(error = format!("{failure:#}"), "a server task failed");
+                Err(error)
+            }
+            (served, None) => served,
+        }
     }
 }
 
