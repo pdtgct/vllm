@@ -42,7 +42,6 @@ pub use fingerprint::FingerprintMode;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 pub use realtime::{
     RealtimeEnd, RealtimeError, RealtimeModel, RealtimeText, RealtimeTranscription,
@@ -53,6 +52,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
@@ -751,7 +751,10 @@ async fn serve_connections<L>(
 where
     L: axum::serve::Listener<Addr = ListenerAddr>,
 {
-    let graceful = GracefulShutdown::new();
+    // hyper-util's `GracefulShutdown` does not watch an upgradeable HTTP/1
+    // connection, so the drain is done here.
+    let drain = CancellationToken::new();
+    let connections = TaskTracker::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let (io, addr) = tokio::select! {
@@ -777,18 +780,29 @@ where
         if !timeouts.keep_alive_enabled {
             builder.keep_alive(false);
         }
-        let connection = builder.serve_connection(TokioIo::new(io), service);
-        let connection = graceful.watch(connection);
+        // `/v1/realtime` and an extension's WebSocket routes upgrade the connection.
+        let connection = builder.serve_connection(TokioIo::new(io), service).with_upgrades();
+        let drain = drain.clone();
 
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
+        connections.spawn(async move {
+            let mut connection = std::pin::pin!(connection);
+            let served = tokio::select! {
+                served = &mut connection => served,
+                () = drain.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(err) = served {
                 trace!(error = %err.as_report(), "failed to serve connection");
             }
         });
     }
 
     drop(listener);
-    graceful.shutdown().await;
+    drain.cancel();
+    connections.close();
+    connections.wait().await;
     Ok(())
 }
 

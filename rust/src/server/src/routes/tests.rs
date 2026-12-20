@@ -20271,9 +20271,29 @@ type RealtimeClient =
 
 /// Serve `state`'s router on a loopback port and connect to `/v1/realtime`.
 async fn realtime_client(state: Arc<AppState>) -> RealtimeClient {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}/v1/realtime", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, build_router(state)).await });
+    use crate::config::HttpListenerMode;
+    use crate::listener::{Listener, MaybeTlsListener};
+
+    let mode = HttpListenerMode::BindTcp {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+    };
+    let listener = Listener::bind(&mode).await.unwrap();
+    let url = format!(
+        "ws://{}/v1/realtime",
+        listener.local_addr_display().unwrap()
+    );
+    let timeouts = crate::ConnectionTimeouts {
+        header_read: Duration::from_secs(5),
+        keep_alive_enabled: true,
+    };
+    // The server's own connection loop, which must pass the upgrade on.
+    tokio::spawn(crate::serve_connections(
+        MaybeTlsListener::plain(listener),
+        build_router(state),
+        std::future::pending(),
+        timeouts,
+    ));
     tokio_tungstenite::connect_async(url).await.expect("connect").0
 }
 
