@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -28,7 +28,7 @@ pub async fn authenticate_api_key(
         return next.run(req).await;
     }
 
-    if verify_token(req.headers().get(AUTHORIZATION), state.api_key_hashes()) {
+    if is_authorized(req.headers(), &state) {
         return next.run(req).await;
     }
 
@@ -37,6 +37,12 @@ pub async fn authenticate_api_key(
         Json(json!({ "error": "Unauthorized" })),
     )
         .into_response()
+}
+
+/// Whether `headers` carry one of the server's API keys. Every request is
+/// authorized when no key is configured.
+pub(crate) fn is_authorized(headers: &HeaderMap, state: &AppState) -> bool {
+    !state.has_api_keys() || verify_token(headers.get(AUTHORIZATION), state.api_key_hashes())
 }
 
 fn requires_auth(path: &str) -> bool {

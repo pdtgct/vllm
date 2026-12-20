@@ -232,7 +232,8 @@ async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
     )
     .expect("write config.json");
     let socket = model_dir.path().join("server.sock");
-    let config = server_config(model_dir.path(), &socket);
+    let mut config = server_config(model_dir.path(), &socket);
+    config.api_keys = vec!["secret".to_owned()];
     let (llm, shut_down) = TestLlm::tracked();
     let shutdown = CancellationToken::new();
     let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
@@ -245,6 +246,12 @@ async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
                     axum::routing::get(move || async move {
                         assert_eq!(server.served_model_names(), ["test-model"]);
                         assert_eq!(server.llm().info().max_model_len, 4096);
+                        // The route is outside the server's guarded prefixes,
+                        // so the extension applies the server's check itself.
+                        let mut headers = axum::http::HeaderMap::new();
+                        assert!(!server.is_authorized(&headers));
+                        headers.insert("authorization", "Bearer secret".parse().unwrap());
+                        assert!(server.is_authorized(&headers));
                         axum::http::StatusCode::IM_A_TEAPOT
                     }),
                 )

@@ -364,6 +364,13 @@ impl ServerHandle {
     pub fn served_model_names(&self) -> &[String] {
         self.0.served_model_names()
     }
+
+    /// Whether a request with these headers passes the server's API-key
+    /// check, which the server applies to its own guarded routes only. An
+    /// extension calls it to guard its routes by the same rule.
+    pub fn is_authorized(&self, headers: &axum::http::HeaderMap) -> bool {
+        middleware::is_authorized(headers, &self.0)
+    }
 }
 
 /// Where the server's [`Llm`] comes from.
