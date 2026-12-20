@@ -24,7 +24,7 @@ impl RealtimeError {
     }
 }
 
-/// The text a call added to the transcript.
+/// The text of one engine output.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RealtimeText {
     pub text: String,
@@ -35,20 +35,44 @@ pub struct RealtimeText {
 /// The end of a transcription.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RealtimeEnd {
+    /// The text of the engine's finished output.
     pub last: RealtimeText,
     /// The prompt tokens of the transcription's usage.
     pub prompt_tokens: usize,
 }
 
+/// What a transcription produces, one per engine output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RealtimeOutput {
+    /// An unfinished output. The route adds its text to the transcript and,
+    /// as in Python, sends a delta only when it carries tokens.
+    Text(RealtimeText),
+    /// The finished output, which always sends a delta. No output follows.
+    End(RealtimeEnd),
+}
+
 /// One transcription: the audio between a commit and its final commit.
-/// Dropping it before [`Self::finish`] aborts its engine request.
+/// Dropping it before its [`RealtimeOutput::End`] aborts its engine request.
+///
+/// Audio goes in and text comes out independently, as in the Python route,
+/// where a generation task reads the audio queue and the route sends a delta
+/// for each engine output. The route waits on [`Self::next_output`] beside
+/// the socket, so a delta does not wait for the client's next message.
 #[async_trait]
 pub trait RealtimeTranscription: Send {
-    /// Hand over 16 kHz mono samples.
-    async fn feed(&mut self, samples: &[f32]) -> Result<RealtimeText, RealtimeError>;
+    /// Hand over 16 kHz mono samples. The call queues them and returns at
+    /// once; a failure reaches the route through [`Self::next_output`].
+    fn feed(&mut self, samples: Vec<f32>);
 
-    /// End the audio and wait for the rest of the transcript.
-    async fn finish(self: Box<Self>) -> Result<RealtimeEnd, RealtimeError>;
+    /// End the audio. [`Self::next_output`] returns the rest of the
+    /// transcript, then its end. No audio follows.
+    fn end(&mut self);
+
+    /// Wait for the next output. The route drops the wait when a client
+    /// message arrives and calls again later, so an output must be lost
+    /// only by being returned. After an error, or after the end, the route
+    /// drops the transcription.
+    async fn next_output(&mut self) -> Result<RealtimeOutput, RealtimeError>;
 }
 
 /// A model that transcribes live audio.

@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::realtime::{RealtimeError, RealtimeModel, RealtimeText, RealtimeTranscription};
+use crate::realtime::{
+    RealtimeEnd, RealtimeError, RealtimeModel, RealtimeOutput, RealtimeText, RealtimeTranscription,
+};
 use crate::routes::openai::utils::types::Usage;
 use crate::state::AppState;
 
@@ -62,24 +64,43 @@ enum ServerEvent<'a> {
 /// The connection ended: the client left or the socket failed.
 struct Gone;
 
-/// What a transcription in progress has produced.
-#[derive(Default)]
-struct Transcript {
+/// A transcription in progress.
+struct Generation {
+    transcription: Box<dyn RealtimeTranscription>,
+    /// The text sent so far.
     text: String,
     completion_tokens: usize,
+    /// The final commit has ended the audio.
+    ended: bool,
+}
+
+impl Generation {
+    /// End the audio.
+    fn end(&mut self) {
+        self.transcription.end();
+        self.ended = true;
+    }
+}
+
+/// What the connection acts on next.
+enum Next {
+    /// A text message from the client.
+    Message(String),
+    /// An output of the transcription in progress.
+    Output(Result<RealtimeOutput, RealtimeError>),
 }
 
 struct Connection {
     socket: WebSocket,
     state: Arc<AppState>,
     model: Arc<dyn RealtimeModel>,
-    /// Text messages received while a transcription call ran.
+    /// Text messages received while a transcription was opened.
     received: VecDeque<String>,
     /// Set by a valid `session.update`: its language and prompt.
     session: Option<(Option<String>, String)>,
     /// Audio no transcription has taken; `None` marks the end of the audio.
     audio: VecDeque<Option<Vec<f32>>>,
-    generation: Option<(Box<dyn RealtimeTranscription>, Transcript)>,
+    generation: Option<Generation>,
 }
 
 pub async fn realtime(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgrade) -> Response {
@@ -151,9 +172,12 @@ impl Connection {
         })
         .await?;
         loop {
-            let message = match self.received.pop_front() {
-                Some(message) => message,
-                None => self.receive().await?,
+            let message = match self.next().await? {
+                Next::Message(message) => message,
+                Next::Output(output) => {
+                    self.output(output).await?;
+                    continue;
+                }
             };
             let Ok(event) = serde_json::from_str::<serde_json::Value>(&message) else {
                 self.error("Invalid JSON", "invalid_json").await?;
@@ -195,10 +219,14 @@ impl Connection {
                     Err(error) => self.error(&error.message, "invalid_language").await?,
                 }
             }
-            ClientEvent::Append { audio } => match decode_audio(&audio) {
-                Some(samples) if self.generation.is_some() => self.feed(samples).await?,
-                Some(samples) => self.audio.push_back(Some(samples)),
-                None => self.error("Invalid audio data", "invalid_audio").await?,
+            ClientEvent::Append { audio } => match (decode_audio(&audio), &mut self.generation) {
+                (Some(samples), Some(generation)) if !generation.ended => {
+                    generation.transcription.feed(samples);
+                }
+                // Audio after the final commit waits in the queue, which the
+                // end of the transcription clears.
+                (Some(samples), _) => self.audio.push_back(Some(samples)),
+                (None, _) => self.error("Invalid audio data", "invalid_audio").await?,
             },
             ClientEvent::Commit { is_final } => {
                 let Some((language, prompt)) = self.session.clone() else {
@@ -206,12 +234,12 @@ impl Connection {
                                    sending a session.update event.";
                     return self.error(message, "model_not_validated").await;
                 };
-                match (is_final, self.generation.is_some()) {
-                    (true, true) => self.finish().await?,
-                    (true, false) => self.audio.push_back(None),
+                match (is_final, &mut self.generation) {
+                    (true, Some(generation)) if !generation.ended => generation.end(),
+                    (true, _) => self.audio.push_back(None),
                     // Generation already in progress: the commit is ignored.
-                    (false, true) => {}
-                    (false, false) => self.start(language.as_deref(), &prompt).await?,
+                    (false, Some(_)) => {}
+                    (false, None) => self.start(language.as_deref(), &prompt).await?,
                 }
             }
         }
@@ -225,51 +253,59 @@ impl Connection {
             Ok(transcription) => transcription,
             Err(error) => return self.error(&error.message, "processing_error").await,
         };
-        self.generation = Some((transcription, Transcript::default()));
-        while self.generation.is_some() {
+        let mut generation = Generation {
+            transcription,
+            text: String::new(),
+            completion_tokens: 0,
+            ended: false,
+        };
+        while !generation.ended {
             match self.audio.pop_front() {
-                Some(Some(samples)) => self.feed(samples).await?,
-                Some(None) => self.finish().await?,
+                Some(Some(samples)) => generation.transcription.feed(samples),
+                Some(None) => generation.end(),
                 None => break,
             }
         }
+        self.generation = Some(generation);
         Ok(())
     }
 
-    async fn feed(&mut self, samples: Vec<f32>) -> Result<(), Gone> {
-        let (mut transcription, mut transcript) =
-            self.generation.take().expect("a transcription is in progress");
-        let added = self.during(transcription.feed(&samples)).await?;
-        match added {
-            Ok(added) => {
-                // An output that carries no token ids sends no delta.
-                if added.tokens > 0 {
-                    self.delta(&mut transcript, added).await?;
-                }
-                self.generation = Some((transcription, transcript));
-                Ok(())
+    /// Act on an output of the transcription in progress.
+    async fn output(&mut self, output: Result<RealtimeOutput, RealtimeError>) -> Result<(), Gone> {
+        match output {
+            Ok(RealtimeOutput::Text(added)) => self.delta(added, false).await,
+            Ok(RealtimeOutput::End(end)) => self.done(end).await,
+            Err(error) => {
+                self.generation = None;
+                self.failed(error).await
             }
-            Err(error) => self.failed(error).await,
         }
     }
 
-    async fn finish(&mut self) -> Result<(), Gone> {
-        let (transcription, mut transcript) =
-            self.generation.take().expect("a transcription is in progress");
-        let end = match self.during(transcription.finish()).await? {
-            Ok(end) => end,
-            Err(error) => return self.failed(error).await,
-        };
-        self.delta(&mut transcript, end.last).await?;
+    /// Add an output's text to the transcript. An unfinished output that
+    /// carries no token ids sends no delta.
+    async fn delta(&mut self, added: RealtimeText, finished: bool) -> Result<(), Gone> {
+        let generation = self.generation.as_mut().expect("a transcription is in progress");
+        generation.text.push_str(&added.text);
+        generation.completion_tokens += added.tokens;
+        if added.tokens == 0 && !finished {
+            return Ok(());
+        }
+        self.send(&ServerEvent::Delta { delta: &added.text }).await
+    }
+
+    async fn done(&mut self, end: RealtimeEnd) -> Result<(), Gone> {
+        self.delta(end.last, true).await?;
+        let generation = self.generation.take().expect("a transcription is in progress");
         let usage = Usage {
             prompt_tokens: end.prompt_tokens,
-            total_tokens: end.prompt_tokens + transcript.completion_tokens,
-            completion_tokens: Some(transcript.completion_tokens),
+            total_tokens: end.prompt_tokens + generation.completion_tokens,
+            completion_tokens: Some(generation.completion_tokens),
             prompt_tokens_details: None,
             completion_tokens_details: None,
         };
         self.send(&ServerEvent::Done {
-            text: &transcript.text,
+            text: &generation.text,
             usage,
         })
         .await?;
@@ -278,24 +314,14 @@ impl Connection {
         Ok(())
     }
 
-    async fn delta(
-        &mut self,
-        transcript: &mut Transcript,
-        added: RealtimeText,
-    ) -> Result<(), Gone> {
-        transcript.text.push_str(&added.text);
-        transcript.completion_tokens += added.tokens;
-        self.send(&ServerEvent::Delta { delta: &added.text }).await
-    }
-
     /// A failure ends the transcription with one error event and no
     /// `transcription.done`.
     async fn failed(&mut self, error: RealtimeError) -> Result<(), Gone> {
         self.error(&error.message, "processing_error").await
     }
 
-    /// Run a transcription call, keeping the messages that arrive meanwhile
-    /// and ending it when the client leaves.
+    /// Open a transcription, keeping the messages that arrive meanwhile and
+    /// ending the call when the client leaves.
     async fn during<T>(&mut self, call: impl Future<Output = T>) -> Result<T, Gone> {
         tokio::pin!(call);
         loop {
@@ -306,8 +332,19 @@ impl Connection {
         }
     }
 
-    async fn receive(&mut self) -> Result<String, Gone> {
-        Self::receive_from(&mut self.socket).await
+    /// The next client message or, while a transcription runs, its next
+    /// output, whichever comes first.
+    async fn next(&mut self) -> Result<Next, Gone> {
+        if let Some(message) = self.received.pop_front() {
+            return Ok(Next::Message(message));
+        }
+        let Some(generation) = &mut self.generation else {
+            return Ok(Next::Message(Self::receive_from(&mut self.socket).await?));
+        };
+        tokio::select! {
+            message = Self::receive_from(&mut self.socket) => Ok(Next::Message(message?)),
+            output = generation.transcription.next_output() => Ok(Next::Output(output)),
+        }
     }
 
     /// The next text message. A binary message ends the connection, as in

@@ -20215,7 +20215,14 @@ mod beam_search {
 /// A realtime model that answers each audio chunk with its sample count.
 struct CountingRealtimeModel;
 
-struct CountingTranscription;
+/// The samples of a chunk the model answers twice: at once, and again later
+/// with no further audio.
+const ANSWERED_TWICE: usize = 800;
+
+struct CountingTranscription {
+    produce: tokio::sync::mpsc::UnboundedSender<crate::RealtimeOutput>,
+    outputs: tokio::sync::mpsc::UnboundedReceiver<crate::RealtimeOutput>,
+}
 
 #[async_trait::async_trait]
 impl crate::RealtimeModel for CountingRealtimeModel {
@@ -20241,29 +20248,56 @@ impl crate::RealtimeModel for CountingRealtimeModel {
                 "prompt is not supported for this model",
             ));
         }
-        Ok(Box::new(CountingTranscription))
+        let (produce, outputs) = tokio::sync::mpsc::unbounded_channel();
+        Ok(Box::new(CountingTranscription { produce, outputs }))
     }
+}
+
+fn counted(text: String, tokens: usize) -> crate::RealtimeOutput {
+    crate::RealtimeOutput::Text(crate::RealtimeText { text, tokens })
 }
 
 #[async_trait::async_trait]
 impl crate::RealtimeTranscription for CountingTranscription {
-    async fn feed(&mut self, samples: &[f32]) -> Result<crate::RealtimeText, crate::RealtimeError> {
-        Ok(crate::RealtimeText {
-            text: format!(" {}", samples.len()),
-            // A single sample is audio the model answers with no token.
-            tokens: usize::from(samples.len() > 1),
-        })
+    fn feed(&mut self, samples: Vec<f32>) {
+        // A single sample is audio the model answers with text and no token.
+        let tokens = usize::from(samples.len() > 1);
+        let _ = self.produce.send(counted(format!(" {}", samples.len()), tokens));
+        if samples.len() == ANSWERED_TWICE {
+            let produce = self.produce.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = produce.send(counted(" later".to_owned(), 1));
+            });
+        }
     }
 
-    async fn finish(self: Box<Self>) -> Result<crate::RealtimeEnd, crate::RealtimeError> {
-        Ok(crate::RealtimeEnd {
-            last: crate::RealtimeText {
-                text: ".".to_owned(),
-                tokens: 1,
-            },
-            prompt_tokens: 1,
-        })
+    fn end(&mut self) {
+        let produce = self.produce.clone();
+        // The rest of the transcript takes the engine a while, so a message
+        // the client sends right after the final commit arrives first.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let end = crate::RealtimeEnd {
+                last: crate::RealtimeText {
+                    text: ".".to_owned(),
+                    tokens: 1,
+                },
+                prompt_tokens: 1,
+            };
+            let _ = produce.send(crate::RealtimeOutput::End(end));
+        });
     }
+
+    async fn next_output(&mut self) -> Result<crate::RealtimeOutput, crate::RealtimeError> {
+        Ok(self.outputs.recv().await.expect("the transcription holds a sender"))
+    }
+}
+
+/// `state` serving `/v1/realtime` with [`CountingRealtimeModel`].
+fn with_counting_realtime_model(state: AppState) -> Arc<AppState> {
+    state.set_realtime_model(Arc::new(CountingRealtimeModel));
+    Arc::new(state)
 }
 
 type RealtimeClient =
@@ -20337,7 +20371,7 @@ fn pcm16_base64(samples: usize) -> String {
 async fn realtime_transcribes_the_audio_between_commits() {
     let (state, engine_task) =
         test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
-    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    let state = with_counting_realtime_model(state);
     let mut client = realtime_client(state).await;
     let model = "Qwen/Qwen1.5-0.5B-Chat";
     let append =
@@ -20377,7 +20411,7 @@ async fn realtime_transcribes_the_audio_between_commits() {
     "#]].assert_debug_eq(&refused);
 
     // Audio sent before the commit waits for it; a second commit is ignored
-    // while the transcription runs; one sample brings no token and no delta.
+    // while the transcription runs; one sample brings text with no token, which joins the transcript and sends no delta.
     let transcribed = realtime_exchange(
         &mut client,
         &[
@@ -20397,32 +20431,58 @@ async fn realtime_transcribes_the_audio_between_commits() {
             "{\"type\":\"transcription.delta\",\"delta\":\" 160\"}",
             "{\"type\":\"transcription.delta\",\"delta\":\" 320\"}",
             "{\"type\":\"transcription.delta\",\"delta\":\".\"}",
-            "{\"type\":\"transcription.done\",\"text\":\" 160 320.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":4,\"completion_tokens\":3,\"completion_tokens_details\":null}}",
+            "{\"type\":\"transcription.done\",\"text\":\" 160 1 320.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":4,\"completion_tokens\":3,\"completion_tokens_details\":null}}",
         ]
     "#]].assert_debug_eq(&transcribed);
 
+    // A delta follows the engine's output, not the client's next message:
+    // the second answer to this chunk arrives while the client sends nothing.
+    let unprompted =
+        realtime_exchange(&mut client, &[commit.clone(), append(ANSWERED_TWICE)], 2).await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"transcription.delta\",\"delta\":\" 800\"}",
+            "{\"type\":\"transcription.delta\",\"delta\":\" later\"}",
+        ]
+    "#]]
+    .assert_debug_eq(&unprompted);
+    // Audio sent after the final commit is dropped when the transcription
+    // ends.
+    let ended = realtime_exchange(&mut client, &[last.clone(), append(640)], 2).await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"transcription.delta\",\"delta\":\".\"}",
+            "{\"type\":\"transcription.done\",\"text\":\" 800 later.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":4,\"completion_tokens\":3,\"completion_tokens_details\":null}}",
+        ]
+    "#]]
+    .assert_debug_eq(&ended);
+
     // The audio's end may come before the commit that starts the
-    // transcription, and a prompt the model refuses fails that commit.
-    let again = realtime_exchange(
-        &mut client,
-        &[
-            append(480),
-            last,
-            commit.clone(),
-            json!({"type": "session.update", "model": model, "prompt": "names"}),
-            commit,
-        ],
-        4,
-    )
-    .await;
+    // transcription.
+    let again = realtime_exchange(&mut client, &[append(480), last, commit.clone()], 3).await;
     expect_test::expect![[r#"
         [
             "{\"type\":\"transcription.delta\",\"delta\":\" 480\"}",
             "{\"type\":\"transcription.delta\",\"delta\":\".\"}",
             "{\"type\":\"transcription.done\",\"text\":\" 480.\",\"usage\":{\"prompt_tokens\":1,\"total_tokens\":3,\"completion_tokens\":2,\"completion_tokens_details\":null}}",
-            "{\"type\":\"error\",\"error\":\"prompt is not supported for this model\",\"code\":\"processing_error\"}",
         ]
     "#]].assert_debug_eq(&again);
+
+    // A prompt the model refuses fails the commit that starts with it.
+    let refused = realtime_exchange(
+        &mut client,
+        &[
+            json!({"type": "session.update", "model": model, "prompt": "names"}),
+            commit,
+        ],
+        1,
+    )
+    .await;
+    expect_test::expect![[r#"
+        [
+            "{\"type\":\"error\",\"error\":\"prompt is not supported for this model\",\"code\":\"processing_error\"}",
+        ]
+    "#]].assert_debug_eq(&refused);
 
     engine_task.await.expect("mock engine task");
 }
@@ -20435,7 +20495,7 @@ async fn realtime_closes_a_connection_made_during_shutdown() {
 
     let (state, engine_task) =
         test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
-    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    let state = with_counting_realtime_model(state);
     state.draining().cancel();
     let mut client = realtime_client(state).await;
 
@@ -20458,7 +20518,7 @@ async fn realtime_closes_open_connections_when_the_server_drains() {
 
     let (state, engine_task) =
         test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
-    let state = Arc::new(state.with_realtime_model(Some(Arc::new(CountingRealtimeModel))));
+    let state = with_counting_realtime_model(state);
     // One connection is idle and one has a transcription in progress.
     let mut idle = realtime_client(Arc::clone(&state)).await;
     let mut busy = realtime_client(Arc::clone(&state)).await;

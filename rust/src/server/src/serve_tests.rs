@@ -222,10 +222,11 @@ async fn provided_llm_is_served_and_shut_down() {
     assert!(shut_down.load(Ordering::SeqCst));
 }
 
-/// An extension reaches the server's `Llm` through its handle, and the `Llm`
-/// is shut down only after a handle kept outside the router is dropped.
+/// An extension reaches the server's `Llm` through a lease of its handle.
+/// The `Llm` is shut down only after the lease is dropped; the handle itself,
+/// kept outside the router, delays nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
+async fn extension_lease_drives_the_llm_and_delays_its_shutdown() {
     let model_dir = tempfile::tempdir().expect("create temp dir");
     std::fs::write(
         model_dir.path().join("config.json"),
@@ -245,8 +246,11 @@ async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
                 router.route(
                     "/extension",
                     axum::routing::get(move || async move {
-                        assert_eq!(server.served_model_names(), ["test-model"]);
-                        assert_eq!(server.llm().info().max_model_len, 4096);
+                        let lease = server.lease().expect("the server is running");
+                        assert_eq!(lease.served_model_names(), ["test-model"]);
+                        assert_eq!(lease.llm().info().max_model_len, 4096);
+                        // A provided `Llm` is opaque.
+                        assert!(lease.engine_core_client().is_none());
                         // The route is outside the server's guarded prefixes,
                         // so the extension applies the server's check itself.
                         let mut headers = axum::http::HeaderMap::new();
@@ -265,14 +269,22 @@ async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
         418
     );
     let kept = kept_rx.await.expect("the extension ran");
+    let lease = kept.lease().expect("the server is running");
 
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!shut_down.load(Ordering::SeqCst));
     assert!(!server.is_finished());
-    drop(kept);
+    drop(lease);
+    // The handle is still held.
     server.await.expect("join server").expect("serve");
     assert!(shut_down.load(Ordering::SeqCst));
+
+    // After the shutdown the handle gives no lease and passes no request.
+    assert!(kept.lease().is_none());
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", "Bearer secret".parse().unwrap());
+    assert!(!kept.is_authorized(&headers));
 }
 
 /// An extension's task that fails shuts the server down, and its error is the

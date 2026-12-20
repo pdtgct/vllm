@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
@@ -75,8 +75,11 @@ pub struct AppState {
     ready_checks: Vec<ReadyCheck>,
     /// Cancelled when the server begins shutting down.
     draining: CancellationToken,
-    /// The model `/v1/realtime` transcribes with, when it is served.
-    realtime_model: Option<Arc<dyn RealtimeModel>>,
+    /// The model `/v1/realtime` transcribes with, when it is served. Set
+    /// before the router is built.
+    realtime_model: OnceLock<Arc<dyn RealtimeModel>>,
+    /// The [`crate::ServerLease`]s frontend extensions hold.
+    extension_leases: AtomicUsize,
 }
 
 /// Whether one extension of the frontend is ready to serve.
@@ -114,18 +117,29 @@ impl AppState {
             decisions: None,
             ready_checks: Vec::new(),
             draining: CancellationToken::new(),
-            realtime_model: None,
+            realtime_model: OnceLock::new(),
+            extension_leases: AtomicUsize::new(0),
         }
     }
 
-    /// Serve `/v1/realtime` with this model.
-    pub(crate) fn with_realtime_model(mut self, model: Option<Arc<dyn RealtimeModel>>) -> Self {
-        self.realtime_model = model;
-        self
+    /// Serve `/v1/realtime` with this model. It is set once, before the
+    /// router is built; a second call is ignored.
+    pub(crate) fn set_realtime_model(&self, model: Arc<dyn RealtimeModel>) {
+        let _ = self.realtime_model.set(model);
     }
 
     pub(crate) fn realtime_model(&self) -> Option<&Arc<dyn RealtimeModel>> {
-        self.realtime_model.as_ref()
+        self.realtime_model.get()
+    }
+
+    /// Count one more [`crate::ServerLease`] held by a frontend extension.
+    pub(crate) fn lease_taken(&self) {
+        self.extension_leases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one [`crate::ServerLease`] returned.
+    pub(crate) fn lease_returned(&self) {
+        self.extension_leases.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Require these checks for `/ready`.
@@ -428,6 +442,7 @@ impl AppState {
             if now >= deadline {
                 warn!(
                     ref_count,
+                    extension_leases = self.extension_leases.load(Ordering::Relaxed),
                     "shutdown deadline elapsed before app state became idle; skipping engine-client shutdown"
                 );
                 return Ok(());

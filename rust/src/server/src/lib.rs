@@ -25,7 +25,7 @@ mod utils;
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -47,7 +47,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 pub use realtime::{
-    RealtimeEnd, RealtimeError, RealtimeModel, RealtimeText, RealtimeTranscription,
+    RealtimeEnd, RealtimeError, RealtimeModel, RealtimeOutput, RealtimeText, RealtimeTranscription,
 };
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
@@ -199,7 +199,6 @@ async fn build_state(
     backends: LoadedModelBackends,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     ready_checks: Vec<ReadyCheck>,
-    realtime_model: Option<Arc<dyn RealtimeModel>>,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
@@ -267,8 +266,7 @@ async fn build_state(
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
         .with_decisions(decisions)
-        .with_ready_checks(ready_checks)
-        .with_realtime_model(realtime_model);
+        .with_ready_checks(ready_checks);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -353,42 +351,89 @@ async fn connect_engine_core(
     Ok((llm, server_info))
 }
 
+/// Builds the model `/v1/realtime` transcribes with.
+type BuildRealtimeModel = Box<dyn FnOnce(ServerHandle) -> Arc<dyn RealtimeModel> + Send>;
+
 /// Extra routes merged into the finalized vLLM router.
 type RouterExtension = Box<dyn FnOnce(Router, ServerHandle) -> Router + Send>;
 
-/// What a router extension may use of the running server.
+/// What a frontend extension may use of the running server.
 ///
-/// After serving, the server shuts the [`Llm`] down once every handle is
-/// dropped, waiting until the shutdown deadline. An extension that keeps a
-/// handle outside the router, such as a listener of its own, drops it when its
-/// work has drained.
+/// The handle keeps nothing of the server alive, so an extension may hold it
+/// for as long as it runs: in a listener of its own, or in the realtime model
+/// it gives the server. To use the [`Llm`] it takes a [`ServerLease`] for the
+/// length of one request or session.
 #[derive(Clone)]
-pub struct ServerHandle(Arc<AppState>);
+pub struct ServerHandle {
+    state: Weak<AppState>,
+    draining: CancellationToken,
+}
 
 impl ServerHandle {
-    /// The [`Llm`] the vLLM routes serve from. An extension that needs
-    /// engine-core specifics downcasts it to [`EngineCoreLlm`].
-    pub fn llm(&self) -> &dyn Llm {
-        self.0.llm()
+    fn new(state: &Arc<AppState>) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            draining: state.draining().clone(),
+        }
     }
 
-    /// The names the model is served under, the primary name first.
-    pub fn served_model_names(&self) -> &[String] {
-        self.0.served_model_names()
+    /// Keep the server's [`Llm`] until the lease is dropped. `None` once the
+    /// server has shut the `Llm` down.
+    pub fn lease(&self) -> Option<ServerLease> {
+        let state = self.state.upgrade()?;
+        state.lease_taken();
+        Some(ServerLease { state })
     }
 
     /// Cancelled when the server begins to shut down, whatever the cause:
     /// the caller's shutdown token, a dead engine, or a listener that
     /// failed. An extension with a listener of its own drains it then.
     pub fn draining(&self) -> &CancellationToken {
-        self.0.draining()
+        &self.draining
     }
 
     /// Whether a request with these headers passes the server's API-key
     /// check, which the server applies to its own guarded routes only. An
-    /// extension calls it to guard its routes by the same rule.
+    /// extension calls it to guard its routes by the same rule. No request
+    /// passes once the server has shut down.
     pub fn is_authorized(&self, headers: &axum::http::HeaderMap) -> bool {
-        middleware::is_authorized(headers, &self.0)
+        (self.state.upgrade()).is_some_and(|state| middleware::is_authorized(headers, &state))
+    }
+}
+
+/// The running server's [`Llm`], kept for one request or session of a
+/// frontend extension.
+///
+/// After serving, the server shuts the `Llm` down once every lease and every
+/// request of its own has ended. It waits for them until the shutdown
+/// deadline; past it, the server skips the `Llm`'s shutdown and logs how many
+/// leases remained.
+pub struct ServerLease {
+    state: Arc<AppState>,
+}
+
+impl ServerLease {
+    /// The [`Llm`] the vLLM routes serve from.
+    pub fn llm(&self) -> &dyn Llm {
+        self.state.llm()
+    }
+
+    /// The engine-core client under the `Llm`, when the server connected to
+    /// engine core itself ([`LlmSource::EngineCore`]). A provided `Llm` is
+    /// opaque, so it has none.
+    pub fn engine_core_client(&self) -> Option<&EngineCoreClient> {
+        (self.state.has_engine_core_client()).then(|| self.state.engine_core_client())
+    }
+
+    /// The names the model is served under, the primary name first.
+    pub fn served_model_names(&self) -> &[String] {
+        self.state.served_model_names()
+    }
+}
+
+impl Drop for ServerLease {
+    fn drop(&mut self) {
+        self.state.lease_returned();
     }
 }
 
@@ -422,7 +467,7 @@ pub struct Server {
     registry: ModelRegistry,
     extend_router: RouterExtension,
     ready_checks: Vec<ReadyCheck>,
-    realtime_model: Option<Arc<dyn RealtimeModel>>,
+    realtime_model: Option<BuildRealtimeModel>,
     tasks: Vec<BoxFuture<'static, Result<()>>>,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
@@ -488,11 +533,15 @@ impl Server {
         self
     }
 
-    /// Serve `/v1/realtime` with `model`. The Python frontend serves the
-    /// route for a model class that supports realtime; here the model family
-    /// brings its implementation.
-    pub fn realtime_model(mut self, model: Arc<dyn RealtimeModel>) -> Self {
-        self.realtime_model = Some(model);
+    /// Serve `/v1/realtime` with the model `build` returns. The Python
+    /// frontend serves the route for a model class that supports realtime;
+    /// here the model family brings its implementation. `build` runs once the
+    /// server has its [`Llm`], before the router is built.
+    pub fn realtime_model(
+        mut self,
+        build: impl FnOnce(ServerHandle) -> Arc<dyn RealtimeModel> + Send + 'static,
+    ) -> Self {
+        self.realtime_model = Some(Box::new(build));
         self
     }
 
@@ -570,7 +619,7 @@ async fn serve(
     shutdown: CancellationToken,
     extend_router: RouterExtension,
     ready_checks: Vec<ReadyCheck>,
-    realtime_model: Option<Arc<dyn RealtimeModel>>,
+    realtime_model: Option<BuildRealtimeModel>,
 ) -> Result<()> {
     let manages_engine =
         matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
@@ -586,7 +635,6 @@ async fn serve(
                 backends,
                 mm_processor_cache,
                 ready_checks,
-                realtime_model,
             )
             .await?;
             anyhow::Ok((tls, state))
@@ -594,7 +642,10 @@ async fn serve(
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
-    let mut app = extend_router(build_router(state.clone()), ServerHandle(state.clone()));
+    if let Some(build) = realtime_model {
+        state.set_realtime_model(build(ServerHandle::new(&state)));
+    }
+    let mut app = extend_router(build_router(state.clone()), ServerHandle::new(&state));
     if let Some(root_path) = config.root_path.clone() {
         app = routes::with_root_path(app, root_path);
     }
