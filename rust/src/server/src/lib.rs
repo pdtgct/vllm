@@ -546,8 +546,8 @@ impl Server {
         .await;
         // A task may be recording its failure: each has ended before the
         // failure is read.
+        tasks.iter().for_each(|task| task.abort());
         for mut task in tasks {
-            task.abort();
             let _ = (&mut task).await;
         }
         let failure = failure.lock().expect("no holder panics").take();
