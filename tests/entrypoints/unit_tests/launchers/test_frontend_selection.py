@@ -115,7 +115,7 @@ def stub(monkeypatch):
             FrontendDecision("python", "auto", UNSUPPORTED),
         ),
         ("auto", [], TEXT, BROKEN, BROKEN_DECISION),
-        # Only the binary knows which speech models it serves.
+        # Only the binary knows which model capabilities it serves.
         ("auto", [], TRANSCRIPTION, SUPPORTED, FrontendDecision("rust", "auto")),
         (
             "auto",
@@ -394,6 +394,27 @@ def fake_rust(monkeypatch, tmp_path):
         return tmp_path / "argv"
 
     return install
+
+
+@pytest.mark.parametrize(
+    ("supports_transcription", "has_persistent_state", "capabilities"),
+    [
+        (False, False, None),
+        (True, False, ["transcription"]),
+        (False, True, ["persistent_state"]),
+        (True, True, ["transcription", "persistent_state"]),
+    ],
+)
+def test_rust_frontend_args_carry_the_model_capabilities(
+    supports_transcription, has_persistent_state, capabilities
+):
+    info = SimpleNamespace(
+        supports_transcription=supports_transcription,
+        has_persistent_state=has_persistent_state,
+    )
+    model_config = SimpleNamespace(_model_info=info, model_weights="")
+    args_dict = rust_frontend_args(serve_args("my/model"), model_config)
+    assert args_dict.get("model_capabilities") == capabilities
 
 
 def test_rust_dry_run_reads_the_verdict(fake_rust):

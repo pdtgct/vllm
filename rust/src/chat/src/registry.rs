@@ -4,7 +4,10 @@
 //! Registries of the model-specific implementations the frontend selects at
 //! model load.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 use crate::multimodal::{self, MultimodalRegistry};
 use crate::parser::reasoning::{self, ReasoningParserRegistry};
@@ -110,6 +113,65 @@ impl<C> Registry<C> {
     }
 }
 
+/// What the engine's model implements beyond text generation, as its Python
+/// model class declares it. The Python launcher resolves the list and passes
+/// it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    /// `SupportsTranscription`: the model transcribes or translates speech.
+    Transcription,
+    /// `SupportsPersistentState`: the engine keeps state for the model
+    /// across the requests of one stream.
+    PersistentState,
+}
+
+impl ModelCapability {
+    /// Whether clients reach the capability through routes of its own. The
+    /// frontend refuses a model with such a capability unless something
+    /// serves it ([`ServedCapabilities`]): a start that succeeded would
+    /// leave out the routes the Python frontend serves for the model.
+    pub fn needs_routes(self) -> bool {
+        match self {
+            Self::Transcription => true,
+            Self::PersistentState => false,
+        }
+    }
+}
+
+impl fmt::Display for ModelCapability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Transcription => "speech-to-text",
+            Self::PersistentState => "persistent state",
+        })
+    }
+}
+
+/// The capabilities that need routes of their own
+/// ([`ModelCapability::needs_routes`]) and that this frontend serves, by
+/// checkpoint. `vllm-rs` itself serves none; a frontend extension that adds
+/// the routes for a model declares it here.
+#[derive(Clone, Default)]
+pub struct ServedCapabilities {
+    /// Config `model_type` → the capabilities served for it.
+    by_model_type: HashMap<String, HashSet<ModelCapability>>,
+}
+
+impl ServedCapabilities {
+    /// Declare that this frontend serves `capability` for a checkpoint whose
+    /// config `model_type` is `model_type`.
+    pub fn serve(&mut self, model_type: &str, capability: ModelCapability) -> &mut Self {
+        self.by_model_type.entry(model_type.to_string()).or_default().insert(capability);
+        self
+    }
+
+    /// Whether [`Self::serve`] declared `capability` for `model_type`.
+    pub(crate) fn serves(&self, model_type: &str, capability: ModelCapability) -> bool {
+        (self.by_model_type.get(model_type)).is_some_and(|served| served.contains(&capability))
+    }
+}
+
 /// Everything model-specific the frontend consults while loading a model.
 ///
 /// No `Default`: an empty registry is a deliberate choice ([`Self::new`]), not
@@ -123,6 +185,8 @@ pub struct ModelRegistry {
     pub reasoning_parsers: ReasoningParserRegistry,
     pub unified_parsers: UnifiedParserRegistry,
     pub multimodal: MultimodalRegistry,
+    /// The model capabilities this frontend serves on routes beyond its own.
+    pub served: ServedCapabilities,
 }
 
 impl ModelRegistry {
@@ -138,6 +202,7 @@ impl ModelRegistry {
             reasoning_parsers: ReasoningParserRegistry::default(),
             unified_parsers: UnifiedParserRegistry::default(),
             multimodal: MultimodalRegistry::default(),
+            served: ServedCapabilities::default(),
         };
         registry
             .unified_parsers

@@ -341,6 +341,20 @@ def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
     return strategy.__name__
 
 
+def _model_capabilities(model_config: "ModelConfig | None") -> list[str]:
+    """What the model class implements beyond text generation, by the names
+    the Rust frontend's `ModelCapability` reads."""
+    if model_config is None:
+        return []
+    info = model_config._model_info
+    capabilities = []
+    if info.supports_transcription:
+        capabilities.append("transcription")
+    if info.has_persistent_state:
+        capabilities.append("persistent_state")
+    return capabilities
+
+
 def rust_frontend_args(
     args: argparse.Namespace, model_config: "ModelConfig | None"
 ) -> dict[str, Any]:
@@ -371,10 +385,10 @@ def rust_frontend_args(
     if (strategy := _decisions_read_strategy(model_config)) is not None:
         args_dict["decisions_read_strategy"] = strategy
 
-    # The Rust frontend serves speech-to-text only for a model its registry
-    # names, and refuses any other.
-    if model_config is not None and model_config._model_info.supports_transcription:
-        args_dict["transcription_model"] = True
+    # The Rust frontend judges these itself: it refuses a capability that
+    # needs routes it does not serve.
+    if capabilities := _model_capabilities(model_config):
+        args_dict["model_capabilities"] = capabilities
 
     # Object storage models (s3://, gs://, az://) have their config and
     # tokenizer pulled into a local directory, which the Rust frontend can

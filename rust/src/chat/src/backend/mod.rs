@@ -104,9 +104,10 @@ pub struct LoadModelBackendsOptions {
     /// Disable frontend-side multimodal preprocessing and render the model as
     /// language-only.
     pub language_model_only: bool,
-    /// Whether the engine's model implements speech-to-text, which this
-    /// frontend serves only for a registered speech model.
-    pub transcription_model: bool,
+    /// What the engine's model implements beyond text generation. Loading
+    /// fails for a capability that needs routes of its own and that the
+    /// registry does not serve for the checkpoint.
+    pub model_capabilities: Vec<crate::ModelCapability>,
     /// How to serialize `message.content` when rendering the chat template.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional server-default chat template override, provided either as an

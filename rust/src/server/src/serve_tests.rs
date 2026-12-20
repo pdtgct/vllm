@@ -132,7 +132,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         structured_outputs_backend: StructuredOutputBackend::default(),
         renderer: RendererSelection::Auto,
         language_model_only: false,
-        transcription_model: false,
+        model_capabilities: Vec::new(),
         chat_template: None,
         decisions_read_strategy: None,
         default_chat_template_kwargs: None,

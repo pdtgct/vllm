@@ -32,6 +32,7 @@ use serde_with::{DefaultOnNull, OneOrMany, serde_as};
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
+use vllm_chat::ModelCapability;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
 use vllm_chat::multimodal::MmLimitPerPrompt;
@@ -933,12 +934,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub decisions_read_strategy: Option<DecisionsReadStrategyArg>,
 
-    /// Whether the engine's model implements speech-to-text, set by the
-    /// Python launcher. Startup fails unless a registered speech model
-    /// serves it.
-    #[arg(long, hide = true)]
+    /// What the engine's model implements beyond text generation, set by
+    /// the Python launcher from the model class. Startup fails for a
+    /// capability that needs routes this frontend does not serve.
+    #[arg(long, hide = true, value_enum, num_args = 0..)]
     #[serde(default)]
-    pub transcription_model: bool,
+    pub model_capabilities: Vec<ModelCapabilityArg>,
 
     /// The model name(s) used in the API. If multiple names are provided, the
     /// server will respond to any of the provided names. The model name in the
@@ -1212,7 +1213,7 @@ impl SharedRuntimeArgs {
             structured_outputs_backend: self.structured_outputs_backend(),
             renderer: self.renderer.clone(),
             language_model_only: self.language_model_only,
-            transcription_model: self.transcription_model,
+            model_capabilities: (self.model_capabilities.iter().copied().map(Into::into)).collect(),
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
@@ -1363,6 +1364,25 @@ impl From<DecisionsReadStrategyArg> for DecisionsReadStrategy {
     fn from(strategy: DecisionsReadStrategyArg) -> Self {
         match strategy {
             DecisionsReadStrategyArg::NextToken => Self::NextToken,
+        }
+    }
+}
+
+/// `--model-capabilities` values: the Python model interfaces the launcher
+/// reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum ModelCapabilityArg {
+    Transcription,
+    PersistentState,
+}
+
+impl From<ModelCapabilityArg> for ModelCapability {
+    fn from(capability: ModelCapabilityArg) -> Self {
+        match capability {
+            ModelCapabilityArg::Transcription => Self::Transcription,
+            ModelCapabilityArg::PersistentState => Self::PersistentState,
         }
     }
 }

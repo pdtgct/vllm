@@ -36,7 +36,9 @@ pub use parser::tool::{ToolParser, ToolParserError, ToolParserRegistry};
 pub use parser::unified::UnifiedParserRegistry;
 pub use parser::{ParserSelection, ToolStrictLevel};
 pub use reasoning::EffortValue;
-pub use registry::{ModelRegistry, Registry, register_builtin_models};
+pub use registry::{
+    ModelCapability, ModelRegistry, Registry, ServedCapabilities, register_builtin_models,
+};
 pub use renderer::hf::ChatTemplateContentFormatOption;
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,

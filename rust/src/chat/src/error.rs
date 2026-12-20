@@ -118,10 +118,13 @@ pub enum Error {
         model_type: String,
     },
     #[error(
-        "the Rust frontend does not serve speech-to-text for model `{model_id}`; set \
+        "the Rust frontend does not serve {capability} for model `{model_id}`; set \
          VLLM_USE_RUST_FRONTEND=0 to use the Python frontend"
     )]
-    TranscriptionModelUnsupported { model_id: String },
+    ModelCapabilityUnserved {
+        model_id: String,
+        capability: crate::ModelCapability,
+    },
     #[error("multimodal preprocessing error: {0}")]
     Multimodal(#[message] String),
     #[error(transparent)]
@@ -275,7 +278,7 @@ impl Error {
             | Self::UnsupportedChatTemplateOption { .. }
             | Self::RendererUnavailableByName { .. }
             | Self::MultimodalModelUnsupported { .. }
-            | Self::TranscriptionModelUnsupported { .. }
+            | Self::ModelCapabilityUnserved { .. }
             | Self::Multimodal(_)
             | Self::IncompatibleParserSelections { .. }
             | Self::ParserUnavailableByName { .. }

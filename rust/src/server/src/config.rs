@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
 use vllm_chat::{
-    ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
-    RendererSelection, ToolStrictLevel,
+    ChatTemplateContentFormatOption, GenerationConfigMode, ModelCapability, ModelRegistry,
+    ParserSelection, RendererSelection, ToolStrictLevel,
 };
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -405,9 +405,9 @@ pub struct ServerConfig {
     /// Disable frontend-side multimodal preprocessing and render the model as
     /// language-only.
     pub language_model_only: bool,
-    /// Whether the engine's model implements speech-to-text, as the Python
-    /// launcher resolved it.
-    pub transcription_model: bool,
+    /// What the engine's model implements beyond text generation, as the
+    /// Python launcher resolved it from the model class.
+    pub model_capabilities: Vec<ModelCapability>,
     /// Server-default chat template override, as a file path or inline
     /// template.
     pub chat_template: Option<String>,

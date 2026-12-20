@@ -220,7 +220,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             tool_call_parser: config.tool_call_parser.clone(),
             reasoning_parser: config.reasoning_parser.clone(),
             language_model_only: config.language_model_only,
-            transcription_model: false,
+            model_capabilities: Vec::new(),
             chat_template: config.chat_template.clone(),
             trust_request_chat_template: config.trust_request_chat_template,
             chat_template_content_format: config.chat_template_content_format,
