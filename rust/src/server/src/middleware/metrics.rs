@@ -18,6 +18,7 @@ use super::body_guard::hold_until_body_dropped;
 const EXCLUDED_HANDLERS: &[&str] = &[
     "/metrics",
     "/health",
+    "/ready",
     "/health_generate",
     "/load",
     "/ping",

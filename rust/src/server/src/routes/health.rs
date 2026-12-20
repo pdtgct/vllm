@@ -23,6 +23,16 @@ pub async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
     }
 }
 
+/// Readiness of this process, as Python's `/ready`: 503 while the engine is
+/// dead, an extension is not ready, or the server is shutting down.
+pub async fn ready(State(state): State<Arc<AppState>>) -> StatusCode {
+    if state.is_ready() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct HealthGenerateParams {
     /// How long to wait for the engines before reporting `probe_timeout`.

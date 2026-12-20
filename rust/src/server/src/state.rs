@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use vllm_chat::ChatLlm;
 use vllm_engine_core_client::EngineCoreClient;
@@ -69,7 +70,14 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// What `/ready` requires of the frontend's extensions.
+    ready_checks: Vec<ReadyCheck>,
+    /// Cancelled when the server begins shutting down.
+    draining: CancellationToken,
 }
+
+/// Whether one extension of the frontend is ready to serve.
+pub(crate) type ReadyCheck = Box<dyn Fn() -> bool + Send + Sync>;
 
 impl AppState {
     /// Construct one application state instance.
@@ -101,7 +109,28 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            ready_checks: Vec::new(),
+            draining: CancellationToken::new(),
         }
+    }
+
+    /// Require these checks for `/ready`.
+    pub(crate) fn with_ready_checks(mut self, ready_checks: Vec<ReadyCheck>) -> Self {
+        self.ready_checks = ready_checks;
+        self
+    }
+
+    /// The token to cancel when the server begins shutting down.
+    pub(crate) fn draining(&self) -> &CancellationToken {
+        &self.draining
+    }
+
+    /// Whether this process can take new work: the `Llm` is healthy, every
+    /// extension is ready, and the server is not shutting down.
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.draining.is_cancelled()
+            && self.llm().is_healthy()
+            && self.ready_checks.iter().all(|ready| ready())
     }
 
     /// Set HTTP/API-server behavior switches.

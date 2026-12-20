@@ -71,7 +71,7 @@ use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
-use crate::state::AppState;
+use crate::state::{AppState, ReadyCheck};
 use crate::tls::ServerTls;
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
@@ -191,6 +191,7 @@ async fn build_state(
     llm: LlmSource,
     backends: LoadedModelBackends,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    ready_checks: Vec<ReadyCheck>,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
@@ -257,7 +258,8 @@ async fn build_state(
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
-        .with_decisions(decisions);
+        .with_decisions(decisions)
+        .with_ready_checks(ready_checks);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -403,6 +405,7 @@ pub struct Server {
     llm: LlmSource,
     registry: ModelRegistry,
     extend_router: RouterExtension,
+    ready_checks: Vec<ReadyCheck>,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
@@ -415,6 +418,7 @@ impl Server {
             llm,
             registry,
             extend_router: Box::new(|router, _server| router),
+            ready_checks: Vec::new(),
             mm_processor_cache: None,
         }
     }
@@ -445,6 +449,14 @@ impl Server {
         self
     }
 
+    /// Require `ready` for `/ready` to answer 200, for an extension whose
+    /// surface starts after the server's own. It is called on every `/ready`
+    /// request, so it reads state and does no work.
+    pub fn ready_when(mut self, ready: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.ready_checks.push(Box::new(ready));
+        self
+    }
+
     /// Share a shm multimodal processor cache with the engine's workers, which
     /// must have opened its segment by the end of the engine-core handshake.
     /// Requires [`LlmSource::EngineCore`].
@@ -472,6 +484,7 @@ impl Server {
             self.mm_processor_cache,
             shutdown,
             self.extend_router,
+            self.ready_checks,
         )
         .await
     }
@@ -484,6 +497,7 @@ async fn serve(
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
     shutdown: CancellationToken,
     extend_router: RouterExtension,
+    ready_checks: Vec<ReadyCheck>,
 ) -> Result<()> {
     let manages_engine =
         matches!(&llm, LlmSource::EngineCore(engine_core) if engine_core.manages_engine);
@@ -493,7 +507,8 @@ async fn serve(
     let (server_tls, state) = tokio::select! {
         result = async {
             let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
-            let state = build_state(&config, llm, backends, mm_processor_cache).await?;
+            let state =
+                build_state(&config, llm, backends, mm_processor_cache, ready_checks).await?;
             anyhow::Ok((tls, state))
         } => result?,
         _ = shutdown.cancelled() => return Ok(()),
@@ -582,9 +597,11 @@ async fn serve(
         let shutdown_deadline = shutdown_deadline.clone();
         let mut shutdown_timeout = config.shutdown_timeout;
         let health = state.llm().subscribe_health();
+        let draining = state.draining().clone();
 
         async move {
             shutdown.cancelled().await;
+            draining.cancel();
             if !*health.borrow() {
                 shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
             }

@@ -11,6 +11,7 @@ use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use std::{fmt, fs};
@@ -2180,6 +2181,15 @@ async fn test_health_app_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    let (state, engine_task) = test_health_state_with_engine_script(script).await;
+    let state = Arc::new(state);
+    (build_router(state.clone()), state, engine_task)
+}
+
+async fn test_health_state_with_engine_script<F>(script: F) -> (AppState, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-openai-health".to_vec();
@@ -2202,11 +2212,8 @@ where
     .expect("connect client");
 
     let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
-    let state = Arc::new(AppState::new(
-        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-        chat,
-    ));
-    (build_router(state.clone()), state, engine_task)
+    let state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat);
+    (state, engine_task)
 }
 
 async fn test_admin_app_with_engine_script<F>(script: F) -> (axum::Router, MockEngineTask)
@@ -9727,6 +9734,62 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
         state.engine_core_client().health_error().as_deref(),
         Some(vllm_engine_core_client::Error::EngineCoreDead)
     ));
+
+    engine_task.await.expect("mock engine task");
+}
+
+async fn ready_status(app: &axum::Router) -> StatusCode {
+    let request = Request::builder().uri("/ready").body(Body::empty()).expect("build request");
+    app.clone().call(request).await.expect("call app").status()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn ready_endpoint_requires_every_extension_and_no_shutdown() {
+    let (state, engine_task) =
+        test_health_state_with_engine_script(|_push| boxed_test_future(async move {})).await;
+    let extension_ready = Arc::new(AtomicBool::new(false));
+    let check = extension_ready.clone();
+    let state =
+        Arc::new(state.with_ready_checks(vec![Box::new(move || check.load(Ordering::Relaxed))]));
+    let app = build_router(state.clone());
+
+    // A healthy engine is not enough while an extension is still starting.
+    assert_eq!(health_status(&app).await.0, StatusCode::OK);
+    assert_eq!(ready_status(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+    extension_ready.store(true, Ordering::Relaxed);
+    assert_eq!(ready_status(&app).await, StatusCode::OK);
+
+    // Shutdown ends readiness and leaves liveness alone.
+    state.draining().cancel();
+    assert_eq!(ready_status(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health_status(&app).await.0, StatusCode::OK);
+
+    engine_task.await.expect("mock engine task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn ready_endpoint_returns_503_after_engine_core_dead_sentinel() {
+    let (app, state, engine_task) = test_health_app_with_engine_script(|push| {
+        boxed_test_future(async move {
+            push.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec()))
+                .await
+                .expect("send sentinel");
+        })
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.engine_core_client().is_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait for unhealthy client");
+
+    assert_eq!(ready_status(&app).await, StatusCode::SERVICE_UNAVAILABLE);
 
     engine_task.await.expect("mock engine task");
 }
