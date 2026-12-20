@@ -24,7 +24,7 @@ mod tls;
 mod utils;
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -39,6 +39,7 @@ pub use config::{
     HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging, ServerConfig, TlsConfig,
 };
 pub use fingerprint::FingerprintMode;
+use futures::future::BoxFuture;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -52,7 +53,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
@@ -374,6 +375,13 @@ impl ServerHandle {
         self.0.served_model_names()
     }
 
+    /// Cancelled when the server begins to shut down, whatever the cause:
+    /// the caller's shutdown token, a dead engine, or a listener that
+    /// failed. An extension with a listener of its own drains it then.
+    pub fn draining(&self) -> &CancellationToken {
+        self.0.draining()
+    }
+
     /// Whether a request with these headers passes the server's API-key
     /// check, which the server applies to its own guarded routes only. An
     /// extension calls it to guard its routes by the same rule.
@@ -413,6 +421,7 @@ pub struct Server {
     extend_router: RouterExtension,
     ready_checks: Vec<ReadyCheck>,
     realtime_model: Option<Arc<dyn RealtimeModel>>,
+    tasks: Vec<BoxFuture<'static, Result<()>>>,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 }
 
@@ -427,6 +436,7 @@ impl Server {
             extend_router: Box::new(|router, _server| router),
             ready_checks: Vec::new(),
             realtime_model: None,
+            tasks: Vec::new(),
             mm_processor_cache: None,
         }
     }
@@ -465,6 +475,15 @@ impl Server {
         self
     }
 
+    /// Run `task` beside the server, from before it loads the model, for an
+    /// extension with a listener of its own. A task that fails shuts the
+    /// server down and its error is the result of [`Server::serve`]. A task
+    /// still running when the server has shut down is aborted.
+    pub fn task(mut self, task: impl Future<Output = Result<()>> + Send + 'static) -> Self {
+        self.tasks.push(Box::pin(task));
+        self
+    }
+
     /// Serve `/v1/realtime` with `model`. The Python frontend serves the
     /// route for a model class that supports realtime; here the model family
     /// brings its implementation.
@@ -493,7 +512,19 @@ impl Server {
 
     /// Run the server until the supplied shutdown token is cancelled.
     pub async fn serve(self, shutdown: CancellationToken) -> Result<()> {
-        serve(
+        let failure = Arc::new(Mutex::new(None));
+        let tasks: Vec<_> = (self.tasks.into_iter())
+            .map(|task| {
+                let (failure, shutdown) = (Arc::clone(&failure), shutdown.clone());
+                AbortOnDropHandle::new(tokio::spawn(async move {
+                    if let Err(error) = task.await {
+                        failure.lock().expect("no holder panics").get_or_insert(error);
+                        shutdown.cancel();
+                    }
+                }))
+            })
+            .collect();
+        let served = serve(
             self.config,
             self.llm,
             self.registry,
@@ -503,7 +534,10 @@ impl Server {
             self.ready_checks,
             self.realtime_model,
         )
-        .await
+        .await;
+        drop(tasks);
+        let failure = failure.lock().expect("no holder panics").take();
+        served.and(failure.map_or(Ok(()), Err))
     }
 }
 
@@ -753,6 +787,8 @@ where
 {
     // hyper-util's `GracefulShutdown` does not watch an upgradeable HTTP/1
     // connection, so the drain is done here.
+    // An upgraded connection has left its connection task and
+    // is not drained here: its route ends it when the server drains.
     let drain = CancellationToken::new();
     let connections = TaskTracker::new();
     let mut shutdown = std::pin::pin!(shutdown);

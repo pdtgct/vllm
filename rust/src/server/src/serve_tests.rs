@@ -275,6 +275,46 @@ async fn router_extension_drives_the_llm_and_delays_its_shutdown() {
     assert!(shut_down.load(Ordering::SeqCst));
 }
 
+/// An extension's task that fails shuts the server down, and its error is the
+/// server's result. The handle's drain token is cancelled when the server
+/// begins to shut down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_task_fails_the_server() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let config = server_config(model_dir.path(), &socket);
+    let (llm, shut_down) = TestLlm::tracked();
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
+    let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .router_extension_with_server(move |router, server| {
+                let _ = kept_tx.send(server.draining().clone());
+                router
+            })
+            .task(async move {
+                let _ = fail_rx.await;
+                anyhow::bail!("the extension's listener failed")
+            })
+            .serve(CancellationToken::new()),
+    );
+
+    assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
+    let draining = kept_rx.await.expect("the extension ran");
+    assert!(!draining.is_cancelled());
+
+    fail_tx.send(()).unwrap();
+    draining.cancelled().await;
+    let error = server.await.expect("join server").expect_err("the task failed");
+    assert_eq!(error.to_string(), "the extension's listener failed");
+    assert!(shut_down.load(Ordering::SeqCst));
+}
+
 /// Requests in flight when the engine dies get their error response before the
 /// server exits, even under `--shutdown-timeout 0`.
 #[tokio::test]
