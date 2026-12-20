@@ -23,19 +23,24 @@ fn serving_extension_receives_resolved_logging_config_and_shutdown() {
     ])
     .unwrap();
     let observed_shutdown = OnceCell::new();
-    let result = run_cli("RustFrontend", cli, |log_level| {
-        assert_eq!(log_level, LogLevel::Error);
-        let observed_shutdown = &observed_shutdown;
-        move |server: Server, shutdown: CancellationToken| {
-            assert_eq!(
-                server.config().api_server_options.request_body_limit_bytes,
-                Some(4096)
-            );
-            assert!(!shutdown.is_cancelled());
-            observed_shutdown.set(shutdown).unwrap();
-            bail!("extension refused startup")
-        }
-    });
+    let result = run_cli(
+        "RustFrontend",
+        cli,
+        |_registry| {},
+        |log_level| {
+            assert_eq!(log_level, LogLevel::Error);
+            let observed_shutdown = &observed_shutdown;
+            move |server: Server, shutdown: CancellationToken| {
+                assert_eq!(
+                    server.config().api_server_options.request_body_limit_bytes,
+                    Some(4096)
+                );
+                assert!(!shutdown.is_cancelled());
+                observed_shutdown.set(shutdown).unwrap();
+                bail!("extension refused startup")
+            }
+        },
+    );
     assert_eq!(result, ExitCode::FAILURE);
     let shutdown = observed_shutdown.get().expect("server callback did not run");
     assert!(
@@ -57,7 +62,34 @@ fn dry_run_checks_engine_compatibility_without_initializing_extension() {
     let result = run_cli::<fn(Server, CancellationToken) -> Result<Server>>(
         "RustFrontend",
         cli,
+        |_registry| {},
         |_log_level| panic!("dry run initialized the extension"),
     );
     assert_eq!(result, ExitCode::SUCCESS);
+}
+
+#[test]
+fn dry_run_accepts_a_renderer_only_the_extension_registers() {
+    let dry_run = |register_models| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--dry-run",
+            "--args-json",
+            r#"{"model_tag":"unused","tokenizer_mode":"extension_renderer"}"#,
+        ])
+        .unwrap();
+        let config = match cli.command {
+            Command::Frontend(args) => args.into_config().unwrap(),
+            _ => unreachable!(),
+        };
+        let mut registry = model_registry();
+        registry.register(register_models);
+        config.server.validate(&registry).map_err(|error| error.to_string())
+    };
+    assert!(dry_run(|_registry| {}).unwrap_err().contains("unknown renderer"));
+    dry_run(|registry| {
+        registry.renderers.alias("extension_renderer", "hf");
+    })
+    .unwrap();
 }

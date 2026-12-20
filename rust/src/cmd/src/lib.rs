@@ -131,6 +131,19 @@ pub fn run_with_frontend_extension<F>(initialize: impl FnOnce(LogLevel) -> F) ->
 where
     F: FnOnce(Server, CancellationToken) -> Result<Server>,
 {
+    run_with_models_and_frontend_extension(|_registry| {}, initialize)
+}
+
+/// [`run_with_frontend_extension`], serving the model families `register_models`
+/// adds beside the built-in ones. Unlike the initializer, it runs for every
+/// subcommand that loads a model, `frontend --dry-run` included.
+pub fn run_with_models_and_frontend_extension<F>(
+    register_models: fn(&mut ModelRegistry),
+    initialize: impl FnOnce(LogLevel) -> F,
+) -> ExitCode
+where
+    F: FnOnce(Server, CancellationToken) -> Result<Server>,
+{
     let process_label =
         match env::args_os().nth(1).as_deref().and_then(OsStr::to_str).unwrap_or_default() {
             "bench" => "Bench",
@@ -142,10 +155,15 @@ where
         let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
         Cli::parse()
     };
-    run_cli(process_label, cli, initialize)
+    run_cli(process_label, cli, register_models, initialize)
 }
 
-fn run_cli<F>(process_label: &str, cli: Cli, initialize: impl FnOnce(LogLevel) -> F) -> ExitCode
+fn run_cli<F>(
+    process_label: &str,
+    cli: Cli,
+    register_models: fn(&mut ModelRegistry),
+    initialize: impl FnOnce(LogLevel) -> F,
+) -> ExitCode
 where
     F: FnOnce(Server, CancellationToken) -> Result<Server>,
 {
@@ -168,7 +186,7 @@ where
     let result = runtime
         .build()
         .context("failed to build Tokio runtime")
-        .and_then(|runtime| runtime.block_on(async_main(cli, configure)));
+        .and_then(|runtime| runtime.block_on(async_main(cli, register_models, configure)));
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -189,8 +207,14 @@ fn model_registry() -> ModelRegistry {
 
 async fn async_main(
     cli: Cli,
+    register_models: fn(&mut ModelRegistry),
     configure: Option<impl FnOnce(Server, CancellationToken) -> Result<Server>>,
 ) -> Result<()> {
+    let model_registry = || {
+        let mut registry = model_registry();
+        registry.register(register_models);
+        registry
+    };
     match cli.command {
         Command::Frontend(args) if args.dry_run => {
             let outcome = match args.into_config() {
