@@ -21,7 +21,7 @@ use crate::error::{Error, Result, bail_multimodal};
 use crate::multimodal::{MultimodalConfigFiles, MultimodalModelInfo};
 use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
-use crate::registry::ModelRegistry;
+use crate::registry::{ModelCapability, ModelRegistry};
 use crate::renderer::hf::{HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::{DynChatRenderer, RendererContext};
 use crate::request::ChatRequest;
@@ -46,15 +46,6 @@ impl HfChatBackend {
     ) -> Result<Self> {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
-        let unserved = options.model_capabilities.iter().copied().find(|&capability| {
-            capability.needs_routes() && !registry.served.serves(model_type, capability)
-        });
-        if let Some(capability) = unserved {
-            return Err(Error::ModelCapabilityUnserved {
-                model_id,
-                capability,
-            });
-        }
         let multimodal_model_info = if options.language_model_only {
             None
         } else {
@@ -178,6 +169,29 @@ impl ChatBackend for HfChatBackend {
     }
 }
 
+/// Refuse a model with a capability that needs routes this frontend has not
+/// declared ([`crate::ServedCapabilities::serve`]). The check needs no
+/// tokenizer, so a server started without one applies it too.
+fn refuse_unserved_capability(
+    files: &ResolvedModelFiles,
+    model_id: &str,
+    model_capabilities: &[ModelCapability],
+    registry: &ModelRegistry,
+) -> Result<()> {
+    let model_config = load_model_config(files.config_path.as_deref())?;
+    let model_type = model_config.model_type().unwrap_or_default();
+    let unserved = model_capabilities.iter().copied().find(|&capability| {
+        capability.needs_routes() && !registry.served.serves(model_type, capability)
+    });
+    match unserved {
+        Some(capability) => Err(Error::ModelCapabilityUnserved {
+            model_id: model_id.to_string(),
+            capability,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Load the Hugging Face text and chat backends for the given model id.
 pub(super) async fn load_model_backends(
     model_id: &str,
@@ -196,6 +210,7 @@ pub(super) async fn load_model_backends(
     })
     .await?;
     files.apply_overrides(&options.hf_overrides)?;
+    refuse_unserved_capability(&files, model_id, &options.model_capabilities, registry)?;
     let text_backend = HfTextBackend::from_resolved_model_files(
         files.clone(),
         model_id.to_string(),
@@ -1002,6 +1017,12 @@ mod tests {
             files.config_path.as_ref().unwrap().with_file_name("preprocessor_config.json");
         write_json(&preprocessor_config_path, r#"{"sampling_rate":16000}"#);
         files.preprocessor_config_path = Some(preprocessor_config_path);
+        crate::backend::hf::refuse_unserved_capability(
+            &files,
+            "test-model",
+            model_capabilities,
+            registry,
+        )?;
         HfChatBackend::from_resolved_model_files(
             files,
             "test-model".to_string(),

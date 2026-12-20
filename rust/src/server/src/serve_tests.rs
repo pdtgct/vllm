@@ -287,6 +287,69 @@ async fn extension_lease_drives_the_llm_and_delays_its_shutdown() {
     assert!(!kept.is_authorized(&headers));
 }
 
+/// A lease held past the shutdown deadline keeps the `Llm` from its shutdown,
+/// and the handle then gives no further lease and passes no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_held_past_the_deadline_closes_the_handle() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.api_keys = vec!["secret".to_owned()];
+    config.shutdown_timeout = Duration::from_millis(300);
+    let (llm, shut_down) = TestLlm::tracked();
+    let shutdown = CancellationToken::new();
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(
+        Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+            .router_extension_with_server(move |router, server| {
+                let _ = kept_tx.send(server);
+                router
+            })
+            .serve(shutdown.clone()),
+    );
+    let kept = kept_rx.await.expect("the extension ran");
+    let lease = kept.lease().expect("the server is running");
+
+    shutdown.cancel();
+    server.await.expect("join server").expect("serve");
+    assert!(!shut_down.load(Ordering::SeqCst));
+    assert_eq!(lease.served_model_names(), ["test-model"]);
+    assert!(kept.lease().is_none());
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", "Bearer secret".parse().unwrap());
+    assert!(!kept.is_authorized(&headers));
+}
+
+/// A model with a capability that needs routes is refused at startup, also by
+/// a server that loads no tokenizer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unserved_capability_is_refused_without_a_tokenizer() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    assert!(config.skip_tokenizer_init);
+    config.model_capabilities = vec![vllm_chat::ModelCapability::Transcription];
+    let (llm, _shut_down) = TestLlm::tracked();
+    let served = Server::new(config, LlmSource::Provided(llm), crate::builtin_registry())
+        .serve(CancellationToken::new())
+        .await;
+    let error = format!("{:#}", served.expect_err("the model is refused"));
+    assert!(
+        error.contains("does not serve speech-to-text"),
+        "unexpected error: {error}"
+    );
+}
+
 /// An extension's task that fails shuts the server down, and its error is the
 /// server's result. The handle's drain token is cancelled when the server
 /// begins to shut down.

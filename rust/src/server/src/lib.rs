@@ -378,11 +378,13 @@ impl ServerHandle {
     }
 
     /// Keep the server's [`Llm`] until the lease is dropped. `None` once the
-    /// server has shut the `Llm` down.
+    /// server has shut the `Llm` down, or has passed its shutdown deadline
+    /// with a lease still held. A lease taken while the server drains delays
+    /// its shutdown, so an extension stops opening work when
+    /// [`Self::draining`] is cancelled.
     pub fn lease(&self) -> Option<ServerLease> {
         let state = self.state.upgrade()?;
-        state.lease_taken();
-        Some(ServerLease { state })
+        state.lease_taken().then_some(ServerLease { state })
     }
 
     /// Cancelled when the server begins to shut down, whatever the cause:
@@ -397,7 +399,8 @@ impl ServerHandle {
     /// extension calls it to guard its routes by the same rule. No request
     /// passes once the server has shut down.
     pub fn is_authorized(&self, headers: &axum::http::HeaderMap) -> bool {
-        (self.state.upgrade()).is_some_and(|state| middleware::is_authorized(headers, &state))
+        (self.state.upgrade())
+            .is_some_and(|state| !state.is_closed() && middleware::is_authorized(headers, &state))
     }
 }
 

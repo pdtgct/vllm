@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
@@ -80,6 +80,8 @@ pub struct AppState {
     realtime_model: OnceLock<Arc<dyn RealtimeModel>>,
     /// The [`crate::ServerLease`]s frontend extensions hold.
     extension_leases: AtomicUsize,
+    /// Set when shutdown gave up waiting for the state to become idle.
+    closed: AtomicBool,
 }
 
 /// Whether one extension of the frontend is ready to serve.
@@ -119,13 +121,15 @@ impl AppState {
             draining: CancellationToken::new(),
             realtime_model: OnceLock::new(),
             extension_leases: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }
     }
 
     /// Serve `/v1/realtime` with this model. It is set once, before the
     /// router is built; a second call is ignored.
     pub(crate) fn set_realtime_model(&self, model: Arc<dyn RealtimeModel>) {
-        let _ = self.realtime_model.set(model);
+        let set = self.realtime_model.set(model);
+        debug_assert!(set.is_ok(), "the realtime model is set once");
     }
 
     pub(crate) fn realtime_model(&self) -> Option<&Arc<dyn RealtimeModel>> {
@@ -133,8 +137,19 @@ impl AppState {
     }
 
     /// Count one more [`crate::ServerLease`] held by a frontend extension.
-    pub(crate) fn lease_taken(&self) {
+    /// `false` once the server has given up waiting for its leases.
+    pub(crate) fn lease_taken(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         self.extension_leases.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether the shutdown deadline passed with the state still in use. The
+    /// state then outlives the server, and grants an extension nothing more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// Count one [`crate::ServerLease`] returned.
@@ -440,6 +455,7 @@ impl AppState {
 
             let now = Instant::now();
             if now >= deadline {
+                self.closed.store(true, Ordering::Relaxed);
                 warn!(
                     ref_count,
                     extension_leases = self.extension_leases.load(Ordering::Relaxed),
