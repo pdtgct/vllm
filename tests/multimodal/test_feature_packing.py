@@ -271,7 +271,11 @@ def test_other_state_and_copies_survive():
     assert cached.is_context_phase("r0") is False  # computes the cached property
     cached.extra = "kept"
     got = _roundtrip(cached)
-    assert got._req_id_to_num_output_tokens == cached._req_id_to_num_output_tokens
+    # Read the instance state directly: the property would recompute it.
+    assert (
+        got.__dict__["_req_id_to_num_output_tokens"]
+        == cached.__dict__["_req_id_to_num_output_tokens"]
+    )
     assert got.extra == "kept"
     for clone in (copy.copy(cached), copy.deepcopy(cached)):
         _assert_same_features(clone.new_mm_features, sent)

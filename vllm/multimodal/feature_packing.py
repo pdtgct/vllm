@@ -27,7 +27,8 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
 )
 
-# A tensor this large already leaves the pickle stream on its own.
+# The queue's out-of-band threshold: a tensor this large already leaves the
+# pickle stream on its own.
 _MAX_STACKED_ROW_BYTES = 1 << 20
 
 # Dtypes for which CPU `torch.stack` and `Tensor.clone` are both defined.
@@ -65,11 +66,11 @@ def _is_stackable(t: object) -> bool:
         and not t.is_quantized
         and t.dtype in _STACKABLE_DTYPES
         and t.device.type == "cpu"
-        and t.numel() * t.element_size() < _MAX_STACKED_ROW_BYTES
         and t.layout == torch.strided
         and not t.requires_grad
         and not t.is_conj()
         and not t.is_neg()
+        and t.numel() * t.element_size() < _MAX_STACKED_ROW_BYTES
     )
 
 
