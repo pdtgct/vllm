@@ -11,7 +11,10 @@ rebuilds the features on the receiving side, each tensor a copy with its
 own storage, because the model runner keeps delivered features after the
 step.
 
-A feature that does not qualify is carried unchanged.
+A feature that does not qualify is carried unchanged, and so is a tensor of
+1 MiB or more, which the queue already sends out of band (or through the
+shared-memory tensor arena) on its own. Core fills `new_mm_features` only
+for input-driven streams.
 """
 
 from typing import Any
@@ -23,6 +26,9 @@ from vllm.multimodal.inputs import (
     MultiModalFieldElem,
     MultiModalKwargsItem,
 )
+
+# A tensor this large already leaves the pickle stream on its own.
+_MAX_STACKED_ROW_BYTES = 1 << 20
 
 # Dtypes for which CPU `torch.stack` and `Tensor.clone` are both defined.
 _STACKABLE_DTYPES = frozenset(
@@ -59,6 +65,7 @@ def _is_stackable(t: object) -> bool:
         and not t.is_quantized
         and t.dtype in _STACKABLE_DTYPES
         and t.device.type == "cpu"
+        and t.numel() * t.element_size() < _MAX_STACKED_ROW_BYTES
         and t.layout == torch.strided
         and not t.requires_grad
         and not t.is_conj()
@@ -83,9 +90,21 @@ def _qualifies(feature: object) -> bool:
 def pack_mm_features(
     mm_features: dict[str, list[MultiModalFeatureSpec]],
 ) -> PackedMMFeatures | None:
-    """Pack the features, or return None when no two tensors share a group.
+    """Pack the features' tensors into one stacked tensor per group.
 
-    The features and their tensors are not modified.
+    Tensors of qualifying features are grouped by field key, shape and dtype;
+    a group of two or more is stacked. Features and their tensors are not
+    modified.
+
+    Args:
+        mm_features: Features by request id, as in
+            `CachedRequestData.new_mm_features`.
+
+    Returns:
+        The stacked tensors and, per request, its entries (a feature carried
+        unchanged, or a packed record), or None when no group has two
+        tensors, in which case the caller sends the features unchanged.
+
     """
     group_of: dict[tuple[str, tuple[int, ...], torch.dtype], int] = {}
     members: list[list[torch.Tensor]] = []
@@ -149,7 +168,14 @@ def unpack_mm_features(
 ) -> dict[str, list[MultiModalFeatureSpec]]:
     """Rebuild the features that `pack_mm_features` packed.
 
-    Each rebuilt tensor is a copy with its own storage.
+    Args:
+        packed: The value `pack_mm_features` returned.
+
+    Returns:
+        The features by request id, in the original order. Each tensor taken
+        from a stacked group is a copy with its own storage, because the model
+        runner keeps delivered features after the step.
+
     """
     stacked, requests = packed
     rows = [tensor.unbind(0) for tensor in stacked]

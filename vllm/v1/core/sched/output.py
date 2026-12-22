@@ -191,7 +191,9 @@ class CachedRequestData:
             from vllm.multimodal.feature_packing import pack_mm_features
 
             # One tensor per group of stream rows instead of one per request,
-            # so that pickling for the workers reduces far fewer tensors.
+            # so that pickling for the workers reduces far fewer tensors. A
+            # copy made through this method (copy.copy, deepcopy) gets equal,
+            # not shared, features.
             packed = pack_mm_features(self.new_mm_features)
             if packed is not None:
                 del state["new_mm_features"]

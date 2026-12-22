@@ -8,13 +8,15 @@ tensors into one stacked tensor per (key, shape, dtype); the worker must get
 back exactly what the scheduler sent, as tensors it may keep.
 """
 
+import copy
 import io
 import pickle
+from unittest import mock
 
 import pytest
 import torch
 
-from vllm.distributed.device_communicators import shm_tensor_arena
+from vllm.distributed.device_communicators import shm_broadcast, shm_tensor_arena
 from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
     _reduce_tensor,
@@ -34,6 +36,14 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.v1.core.sched.output import CachedRequestData
+
+
+class _SubItem(MultiModalKwargsItem):
+    pass
+
+
+class _SubElem(MultiModalFieldElem):
+    pass
 
 
 def _feature(
@@ -102,6 +112,11 @@ def _assert_same_features(got, sent) -> None:
                 # `MultiModalFieldElem.__eq__` compares only the field's type.
                 assert ge.field == se.field
                 assert type(ge.data) is type(se.data)
+                if isinstance(se.data, list):
+                    assert all(
+                        torch.equal(a, b) for a, b in zip(ge.data, se.data, strict=True)
+                    )
+                    continue
                 if se.data.is_nested:
                     assert all(
                         torch.equal(a, b)
@@ -210,6 +225,10 @@ def test_mixed_features_roundtrip_unchanged():
         ),
         pytest.param(lambda: torch.randn(1, 8).to(torch.float8_e4m3fn), None, id="fp8"),
         pytest.param(lambda: torch.randn(1, 8), torch.ones(1) > 0, id="is_embed"),
+        pytest.param(lambda: torch.randn(1, 8, device="meta"), None, id="meta"),
+        pytest.param(lambda: torch._neg_view(torch.randn(1, 8)), None, id="neg"),
+        pytest.param(lambda: torch.randn(1, 1 << 18), None, id="1MiB"),
+        pytest.param(lambda: [torch.randn(2), torch.randn(3)], None, id="list"),
     ],
 )
 def test_unsupported_features_are_not_packed(make, is_embed):
@@ -219,6 +238,43 @@ def test_unsupported_features_are_not_packed(make, is_embed):
         f"r{i}": [_feature(i, {"rows": make()}, is_embed=is_embed)] for i in range(2)
     }
     assert pack_mm_features(sent) is None
+
+
+def test_subclasses_and_non_tensor_fields_are_not_packed():
+    """A feature keeps today's path, as the very same object, when its item or
+    an element is a subclass, or when any of its fields is not a tensor."""
+    field = MultiModalBatchedField(keep_on_cpu=True)
+    sub_item = _feature(10, None)
+    sub_item.data = _SubItem(
+        {"rows": MultiModalFieldElem(data=torch.randn(1, 8), field=field)}
+    )
+    sub_elem = _feature(11, None)
+    sub_elem.data = MultiModalKwargsItem(
+        {"rows": _SubElem(data=torch.randn(1, 8), field=field)}
+    )
+    mixed = _feature(12, {"rows": torch.randn(1, 8)})
+    mixed.data["meta"] = MultiModalFieldElem(data=[torch.randn(2)], field=field)
+    sent = _stream_rows(2, width=8) | {"x": [sub_item], "y": [sub_elem], "z": [mixed]}
+    packed = pack_mm_features(sent)
+    assert packed is not None
+    entries = dict(packed[1])
+    for req_id in ("x", "y", "z"):
+        assert entries[req_id][0] is sent[req_id][0]
+    _assert_same_features(_roundtrip(_cached(sent)).new_mm_features, sent)
+
+
+def test_other_state_and_copies_survive():
+    """Every other instance attribute, including a computed cached property,
+    survives pickling, and copy.copy and copy.deepcopy give equal features."""
+    sent = _stream_rows(3)
+    cached = _cached(sent)
+    assert cached.is_context_phase("r0") is False  # computes the cached property
+    cached.extra = "kept"
+    got = _roundtrip(cached)
+    assert got._req_id_to_num_output_tokens == cached._req_id_to_num_output_tokens
+    assert got.extra == "kept"
+    for clone in (copy.copy(cached), copy.deepcopy(cached)):
+        _assert_same_features(clone.new_mm_features, sent)
 
 
 def test_packs_only_groups_of_two_or_more():
@@ -236,13 +292,22 @@ def test_packs_only_groups_of_two_or_more():
 def test_pickling_leaves_scheduler_features_untouched():
     """The scheduler keeps `req.mm_features` for replay and recovery."""
     sent = _stream_rows(4)
+    lists = dict(sent)
     before = {
-        r: [(f, f.data, f.data["rows"].data) for f in fs] for r, fs in sent.items()
+        r: [(f, f.data, f.data["rows"], f.data["rows"].data) for f in fs]
+        for r, fs in sent.items()
     }
     values = {r: fs[0].data["rows"].data.clone() for r, fs in sent.items()}
-    _dumps(_cached(sent))
+    cached = _cached(sent)
+    _dumps(cached)
+    assert cached.new_mm_features is sent
     for r, fs in sent.items():
-        assert [(f, f.data, f.data["rows"].data) for f in fs] == before[r]
+        assert fs is lists[r]
+        for f, (f0, item0, elem0, t0) in zip(fs, before[r]):
+            assert f is f0
+            assert f.data is item0
+            assert f.data["rows"] is elem0
+            assert f.data["rows"].data is t0
         assert torch.equal(fs[0].data["rows"].data, values[r])
 
 
@@ -268,9 +333,10 @@ def test_rebuilt_rows_own_their_storage():
         pytest.param(256, id="overflow"),
     ],
 )
-def test_message_queue_successive_steps(rows):
-    """Through a real queue, rows from earlier steps keep their values after
-    later steps reuse the ring."""
+def test_message_queue_successive_steps(rows, request):
+    """Through a real queue, on each of its paths, rows from earlier steps
+    keep their values after later steps reuse the ring."""
+    path = request.node.callspec.id
     writer = MessageQueue(
         n_reader=1,
         n_local_reader=1,
@@ -288,8 +354,20 @@ def test_message_queue_successive_steps(rows):
                 f"r{i}": [_feature(i, {"rows": torch.full((1, 2567), float(step))})]
                 for i in range(rows)
             }
-            writer.enqueue(_cached(sent))
-            got = reader.dequeue(timeout=5)
+            with (
+                mock.patch.object(
+                    MessageQueue, "recv", wraps=MessageQueue.recv
+                ) as recv,
+                mock.patch.object(
+                    shm_broadcast.pickle, "loads", wraps=pickle.loads
+                ) as loads,
+            ):
+                writer.enqueue(_cached(sent))
+                got = reader.dequeue(timeout=5)
+                num_oob = len(loads.call_args.kwargs.get("buffers") or ())
+                loads.reset_mock()
+                assert recv.call_count == int(path == "overflow")
+                assert (num_oob > 0) == (path != "inline")
             _assert_same_features(got.new_mm_features, sent)
             kept.append((step, got.new_mm_features))
         for step, features in kept:
@@ -300,18 +378,34 @@ def test_message_queue_successive_steps(rows):
         writer.shutdown()
 
 
-def test_arena_path_success_fallback_and_reuse(monkeypatch):
-    """With an arena, a large stacked step goes into a slot; when every slot
-    is occupied it falls back to today's path; rows rebuilt earlier keep their
-    values while later steps reuse the slot."""
-    monkeypatch.setattr(shm_tensor_arena, "_ARENA_MIN_BYTES", 1 << 20)
-    writer = ShmTensorArena(1, 4 << 20, 1)
+def test_arena_path_success_fallback_and_reuse():
+    """A stacked step of 8 MiB or more goes into the arena; its slot is freed
+    once unpickling ends, because the rows are copies; a later step reuses
+    the slot while the earlier rows are still held; and with the slot
+    occupied a step falls back to an out-of-band buffer."""
+    writer = ShmTensorArena(1, 16 << 20, 1)
     reader = ShmTensorArena(*writer.handle(), reader_rank=0)
-    monkeypatch.setitem(
-        shm_tensor_arena._TENSOR_ARENAS, reader.shared_memory.name, reader
-    )
+    written: list[int] = []
+    orig_write = writer.write_tensor
 
-    def dumps_arena(obj):
+    def spy_write(t):
+        idx = orig_write(t)
+        if idx is not None:
+            written.append(idx)
+        return idx
+
+    def drain():
+        reader.flush_releases()
+        if reader._deferred_releases:
+            torch.accelerator.synchronize()
+            reader.flush_releases()
+
+    def step(value):
+        # 1,024 narrow rows: a 10.5 MB stack, over the arena's 8 MiB minimum.
+        sent = {
+            f"r{i}": [_feature(i, {"rows": torch.full((1, 2567), float(value))})]
+            for i in range(1024)
+        }
         buffers = []
 
         def callback(buf):
@@ -324,27 +418,25 @@ def test_arena_path_success_fallback_and_reuse(monkeypatch):
         bio = io.BytesIO()
         pickler = _ArenaPickler(bio, writer, buffer_callback=callback)
         pickler.dispatch_table = {torch.Tensor: _reduce_tensor}
-        pickler.dump(obj)
-        return bio.getvalue(), buffers
-
-    def step(value):
-        sent = {
-            f"r{i}": [_feature(i, {"rows": torch.full((1, 2567), float(value))})]
-            for i in range(128)
-        }
-        data, buffers = dumps_arena(_cached(sent))
-        got = pickle.loads(data, buffers=buffers).new_mm_features
+        n = len(written)
+        with mock.patch.dict(
+            shm_tensor_arena._TENSOR_ARENAS, {reader.shared_memory.name: reader}
+        ):
+            pickler.dump(_cached(sent))
+            got = pickle.loads(bio.getvalue(), buffers=buffers).new_mm_features
         _assert_same_features(got, sent)
-        return got
+        return got, len(written) - n, len(buffers)
 
-    first = step(1)  # 1.3 MB stacked: written to the arena's only slot
-    # The rows are copies, so the stacked tensor (and its slot) is released.
-    reader.flush_releases()
-    second = step(2)  # reuses the slot
-    reader.flush_releases()
-    occupied = writer.write_tensor(torch.zeros(1 << 19))  # occupy the slot
-    assert occupied is not None
-    third = step(3)  # no free slot: today's path
+    with mock.patch.object(writer, "write_tensor", side_effect=spy_write):
+        first, used, oob = step(1)
+        assert (used, oob) == (1, 0)
+        drain()
+        second, used, oob = step(2)  # reuses the freed slot
+        assert (used, oob) == (1, 0)
+        drain()
+        assert orig_write(torch.zeros(1 << 20)) is not None  # occupy the slot
+        third, used, oob = step(3)
+        assert (used, oob) == (0, 1)
     for value, got in ((1, first), (2, second), (3, third)):
         for fs in got.values():
             assert torch.all(fs[0].data["rows"].data == value)
