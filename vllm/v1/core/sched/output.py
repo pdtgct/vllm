@@ -185,6 +185,27 @@ class CachedRequestData:
     def __repr__(self) -> str:
         return self.anon_repr()
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        if self.new_mm_features:
+            from vllm.multimodal.feature_packing import pack_mm_features
+
+            # One tensor per group of stream rows instead of one per request,
+            # so that pickling for the workers reduces far fewer tensors.
+            packed = pack_mm_features(self.new_mm_features)
+            if packed is not None:
+                del state["new_mm_features"]
+                state["_packed_mm_features"] = packed
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        packed = state.pop("_packed_mm_features", None)
+        self.__dict__.update(state)
+        if packed is not None:
+            from vllm.multimodal.feature_packing import unpack_mm_features
+
+            self.new_mm_features = unpack_mm_features(packed)
+
     @property
     def num_reqs(self) -> int:
         return len(self.req_ids)
