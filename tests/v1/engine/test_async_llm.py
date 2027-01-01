@@ -38,7 +38,12 @@ from vllm.profiler.wrapper import (
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.torch_utils import set_default_torch_num_threads
+from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.output_processor import (
+    OutputProcessor,
+    RequestOutputCollector,
+)
 from vllm.v1.metrics.loggers import (
     AggregatedLoggingStatLogger,
     LoggingStatLogger,
@@ -118,6 +123,7 @@ def _mock_async_llm_dependencies(monkeypatch: pytest.MonkeyPatch):
 
 def _mock_vllm_config() -> MagicMock:
     vllm_config = MagicMock()
+    vllm_config.lora_config = None
     vllm_config.logging_config = LoggingConfig()
     vllm_config.observability_config.otlp_traces_endpoint = None
     vllm_config.scheduler_config.stream_interval = 1
@@ -167,6 +173,48 @@ def test_retryable_request_error_reaches_caller(
 
     with pytest.raises(RetryableRequestError):
         asyncio.run(run())
+
+
+def test_abort_all_raises_the_error_in_each_request(monkeypatch: pytest.MonkeyPatch):
+    """`abort_all` ends each unfinished request with the given error, not with
+    the final output of an abort, and aborts it in the engine."""
+    vllm_config = _mock_vllm_config()
+    vllm_config.profiler_config.should_profile_frontend = False
+    engine_core = _mock_async_llm_dependencies(monkeypatch)
+    engine_core.abort_requests_async = AsyncMock()
+    engine = AsyncLLM(vllm_config, MagicMock(), log_stats=False)
+    engine.output_processor = OutputProcessor(None, collect_stats=False)
+
+    async def run():
+        queues = {}
+        for request_id in ("a", "b"):
+            request = EngineCoreRequest(
+                request_id=f"{request_id}-internal",
+                external_req_id=request_id,
+                prompt_token_ids=[1],
+                mm_features=None,
+                sampling_params=SamplingParams(detokenize=False),
+                pooling_params=None,
+                arrival_time=0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            )
+            queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id)
+            engine.output_processor.add_request(request, None, queue=queue)
+            queues[request_id] = queue
+
+        await engine.abort_all(RetryableRequestError("shutting down"))
+
+        for queue in queues.values():
+            with pytest.raises(RetryableRequestError, match="shutting down"):
+                await queue.get()
+
+    asyncio.run(run())
+    assert not engine.output_processor.request_states
+    engine_core.abort_requests_async.assert_awaited_once_with(
+        ["a-internal", "b-internal"]
+    )
 
 
 def test_cuda_profiler_requests_reach_engine_core(monkeypatch: pytest.MonkeyPatch):
@@ -678,13 +726,21 @@ async def test_multi_abort(output_kind: RequestOutputKind):
                 )
             )
 
-        # Let requests start generating, use a longer sleep to ensure all
-        # requests have exited prefill and produced at least one
-        # decode token before we abort.
-        await asyncio.sleep(1.0)
-
         # Use multi-abort to abort multiple requests at once
         abort_request_ids = [request_ids[i] for i in REQUEST_IDS_TO_ABORT]
+
+        # Wait until each request to abort is registered and has produced a token.
+        processor = engine.output_processor
+
+        def has_token(request_id: str) -> bool:
+            return any(
+                processor.request_states[i].detokenizer.num_output_tokens() > 0
+                for i in processor.external_req_ids.get(request_id, ())
+            )
+
+        async with asyncio.timeout(60):
+            while not all(has_token(r) for r in abort_request_ids):
+                await asyncio.sleep(0.1)
         await engine.abort(abort_request_ids, internal=False)
 
         # Wait for all tasks to complete

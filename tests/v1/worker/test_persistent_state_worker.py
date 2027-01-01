@@ -3,6 +3,7 @@
 """Worker, model-state and bounded-history behaviour of persistent state."""
 
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker import gpu_worker
+from vllm.v1.worker.gpu import warmup
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -427,10 +429,15 @@ def _warmup_worker(monkeypatch, *, accepts_synthetic_warmup: bool):
         "run_kv_cache_sizing_warmup",
         lambda *args: calls.append("sizing_warmup"),
     )
+    monkeypatch.setattr(
+        gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
+    )
     kv_cache = SimpleNamespace(
         min_committed_blocks=1,
         reserved_headroom_bytes=PROFILED_PEAK,
         commit=lambda *args, **kwargs: None,
+        release_physical=lambda: None,
+        recommit=lambda: None,
     )
 
     def record_transient_peak():
@@ -465,7 +472,9 @@ def _warmup_worker(monkeypatch, *, accepts_synthetic_warmup: bool):
         device=torch.device("cpu"),
         init_free_memory=0,
         requested_memory=0,
+        model_share_engine=None,
         model_runner=SimpleNamespace(
+            model=None,
             is_pooling_model=False,
             maybe_remove_all_loras=lambda lora_config: None,
             lora_config=None,
@@ -514,6 +523,45 @@ def test_failed_warmup_restores_the_active_peak_tracker(monkeypatch):
         assert gpu_worker.active_peak_tracker.get() is outer
     finally:
         gpu_worker.active_peak_tracker.reset(token)
+
+
+def test_warmup_initializes_the_state_pages_its_requests_hold():
+    """A warmup step initializes its new requests' state pages."""
+    runner = SimpleNamespace(state_page_initializer=SimpleNamespace(group_ids=[1]))
+    output = SimpleNamespace(
+        scheduled_new_reqs=[
+            SimpleNamespace(block_ids=([3], [5])),
+            SimpleNamespace(block_ids=([4], [6])),
+        ],
+        new_state_block_ids=None,
+    )
+
+    warmup._initialize_state_pages(runner, output)
+
+    assert output.new_state_block_ids == {1: [5, 6]}
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_warmup_requests_hold_only_the_null_block_while_writes_go_there(
+    monkeypatch, redirect
+):
+    """While a warmup's writes go to the null block, its requests' block ids
+    name only that block, as the block tables do: under the extensible KV
+    cache the other pages may have no memory behind them, and a model state
+    reads its requests' block ids."""
+    monkeypatch.setattr(warmup, "num_committable_kv_blocks", lambda runner: 8)
+    runner = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(block_pool_ids=[0, 0]),
+        block_tables=SimpleNamespace(redirect_writes_to_null_block=redirect),
+    )
+    blocks = warmup._WarmupBlockIds(runner)
+
+    held = [list(ids) for _ in range(2) for ids in blocks.alloc([1, 2])]
+
+    if redirect:
+        assert held == [[0], [0, 0], [0], [0, 0]]
+    else:
+        assert held == [[1], [2, 3], [4], [5, 6]]
 
 
 def test_runner_shutdown_releases_the_state_pages(monkeypatch):

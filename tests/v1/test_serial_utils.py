@@ -647,7 +647,7 @@ def test_engine_core_output_token_values_roundtrip():
     sent = EngineCoreOutputs(
         outputs=[
             EngineCoreOutput("r0", [5, 6], new_token_values=batch[1, :2]),
-            EngineCoreOutput("r1", [7], terminal=True),
+            EngineCoreOutput("r1", [7], aux_objects=[("key", 0, 1)]),
         ]
     )
 
@@ -659,7 +659,7 @@ def test_engine_core_output_token_values_roundtrip():
     assert with_values.new_token_values.dtype == np.float32
     np.testing.assert_array_equal(with_values.new_token_values, batch[1, :2])
     assert without_values.new_token_values is None
-    assert without_values.terminal
+    assert without_values.aux_objects == [("key", 0, 1)]
 
 
 def test_engine_core_output_token_values_wire_compat():
@@ -670,22 +670,22 @@ def test_engine_core_output_token_values_wire_compat():
     sent = EngineCoreOutput(
         "r0",
         [5, 6],
-        terminal=True,
+        aux_objects=[("key", 0, 2)],
         new_token_values=np.ones((2, 3), dtype=np.float32),
     )
     (frame,) = MsgpackEncoder().encode(sent)
     fields = msgspec.msgpack.decode(frame)
     assert len(fields) == len(EngineCoreOutput.__struct_fields__)
 
-    # The previous writer's array ends at terminal.
+    # The previous writer's array ends at aux_objects.
     received = MsgpackDecoder(EngineCoreOutput).decode(
         msgspec.msgpack.encode(fields[:-1])
     )
     assert received.new_token_values is None
     assert received.new_token_ids == [5, 6]
-    assert received.terminal
+    assert received.aux_objects == [("key", 0, 2)]
 
-    # The previous reader's schema ends at terminal.
+    # The previous reader's schema ends at aux_objects.
     previous_output = msgspec.defstruct(
         "PreviousEngineCoreOutput",
         [(name, Any, None) for name in EngineCoreOutput.__struct_fields__[:-1]],
@@ -694,4 +694,4 @@ def test_engine_core_output_token_values_wire_compat():
     previous = msgspec.msgpack.decode(frame, type=previous_output)
     assert previous.request_id == "r0"
     assert previous.new_token_ids == [5, 6]
-    assert previous.terminal is True
+    assert previous.aux_objects == [["key", 0, 2]]

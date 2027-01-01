@@ -348,6 +348,7 @@ async def test_create_transcription_non_streaming_joins_chunks_by_language():
 
     models = MagicMock(spec=OpenAIServingModels)
     models.lora_requests = {}
+    models.skip_model_name_validation = False
     models.is_base_model.return_value = True
 
     preprocess_mock = AsyncMock(
@@ -434,6 +435,7 @@ async def test_file_routes_refuse_an_input_driven_model(
 
     models = MagicMock(spec=OpenAIServingModels)
     models.lora_requests = {}
+    models.skip_model_name_validation = False
     models.is_base_model.return_value = True
 
     preprocess_mock = AsyncMock()

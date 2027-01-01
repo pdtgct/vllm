@@ -78,7 +78,8 @@ from vllm.v1.engine.core import (
     EngineCoreProc,
     EngineShutdownState,
 )
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine.core_client import InprocClient, _process_utility_output
+from vllm.v1.engine.exceptions import StreamAdmissionError
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
@@ -429,6 +430,7 @@ def _state_llm(
 
     config = MagicMock()
     config.logging_config = LoggingConfig()
+    config.lora_config = None
     config.observability_config.otlp_traces_endpoint = None
     config.profiler_config.should_profile_frontend = False
     config.is_mm_encoder_only = False
@@ -1047,6 +1049,36 @@ def test_admit_stream_admits_or_returns_the_refusal_reason(
     assert core.output_queue.published == []
 
 
+@pytest.mark.asyncio
+async def test_generate_raises_the_shutdown_refusal_of_a_new_stream(monkeypatch):
+    """A draining core refuses the admission call itself, and the caller gets
+    the same typed, retryable error as for the other admission refusals."""
+    core, _ = _live_core(monkeypatch)
+    core.shutdown_state = EngineShutdownState.SHUTTING_DOWN
+    llm = _state_llm(monkeypatch)
+
+    async def admit(request):
+        future = asyncio.get_running_loop().create_future()
+        core._handle_client_request(
+            EngineCoreRequestType.UTILITY, (1, 0, "admit_stream", (request,))
+        )
+        _, outputs = core.output_queue.get_nowait()
+        _process_utility_output(outputs.utility_output, {0: future})
+        return await future
+
+    llm.engine_core.admit_stream_async.side_effect = admit
+
+    async def chunks():
+        yield StreamingInput(prompt=TokensPrompt(prompt_token_ids=[1]))
+
+    with pytest.raises(StreamAdmissionError) as excinfo:
+        await _consume(llm, chunks())
+
+    assert excinfo.value.reason == "engine_shutting_down"
+    assert not core.scheduler.requests
+    assert not llm.output_processor.has_unfinished_requests()
+
+
 def test_admit_stream_is_refused_for_an_ordinary_model():
     core = _bare_core(create_scheduler())
 
@@ -1269,17 +1301,16 @@ def test_second_unadmitted_opener_beyond_the_active_limit_is_refused(monkeypatch
 
 
 @pytest.mark.parametrize(
-    ("held_kind", "make_input", "finish_reason"),
+    ("held_kind", "make_input", "code"),
     [
-        (None, lambda: _stream_request("s", 3), FinishReason.ABORT),
-        ("parked", lambda: _stream_request("s", 3), FinishReason.ABORT),
-        ("parked", _update, FinishReason.ABORT),
-        ("parked", lambda: _no_tokens(continuation=True), FinishReason.ABORT),
+        (None, lambda: _stream_request("s", 3), "engine_shutting_down"),
+        ("parked", lambda: _stream_request("s", 3), None),
+        ("parked", lambda: _no_tokens(continuation=True), "validation_error"),
     ],
-    ids=["opener", "opener_for_held_id", "continuation", "inapplicable_continuation"],
+    ids=["opener", "opener_for_held_id", "inapplicable_continuation"],
 )
-def test_shutdown_rejects_each_add_with_one_terminal_output(
-    monkeypatch, held_kind, make_input, finish_reason
+def test_shutdown_ends_new_streams_and_broken_inputs_with_one_terminal_output(
+    monkeypatch, held_kind, make_input, code
 ):
     core, free_pages = _live_core(monkeypatch)
     if held_kind is not None:
@@ -1289,7 +1320,34 @@ def test_shutdown_rejects_each_add_with_one_terminal_output(
     _add(core, make_input())
 
     assert not core.scheduler.has_request("s")
-    _assert_ended_after_free(core, free_pages, finish_reason)
+    output = _assert_ended_after_free(core, free_pages, FinishReason.ERROR, code)
+    assert (output.error is None) is (code is None)
+
+
+def test_shutdown_keeps_a_held_stream_draining(monkeypatch):
+    core, _ = _live_core(monkeypatch)
+    _hold_kind(core, "parked")
+    core.shutdown_state = EngineShutdownState.REQUESTED
+
+    _add(core, _update())
+
+    assert core.scheduler.holds_stream("s")
+    assert core.output_queue.published == []
+
+
+def test_shutdown_deadline_ends_a_held_stream(monkeypatch):
+    core, free_pages = _live_core(monkeypatch)
+    _hold_kind(core, "parked")
+    core.vllm_config.shutdown_timeout = 0
+    core._shutdown_deadline = float("inf")
+    core.shutdown_state = EngineShutdownState.REQUESTED
+
+    core._handle_shutdown()
+
+    assert not core.scheduler.has_request("s")
+    _assert_ended_after_free(
+        core, free_pages, FinishReason.ERROR, "engine_shutting_down"
+    )
 
 
 @pytest.mark.parametrize("make_input", [_update, _close], ids=["input", "close"])
