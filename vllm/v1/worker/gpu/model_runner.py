@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -29,24 +29,26 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
+from vllm.compilation.cudagraph_pool import capture_pool
 from vllm.compilation.wrapper import (
     compile_model_with_stock_torch,
     remove_bytecode_hooks,
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.distributed.aux_output_connector.fields import FieldCaptureContext
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
-    get_aux_output_connector,
+    attach_aux_output_connector,
 )
 from vllm.distributed.parallel_state import (
+    check_parallel_groups_used,
     get_dcp_group,
     get_pp_group,
     graph_capture,
@@ -88,7 +90,11 @@ from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
+from vllm.utils.torch_utils import (
+    STR_DTYPE_TO_TORCH_DTYPE,
+    async_tensor_h2d,
+    current_stream,
+)
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -98,14 +104,12 @@ from vllm.v1.outputs import (
     ECConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
-    create_speculative_target_watermarker,
+    create_sampler_watermarker,
     speculative_target_watermark_key,
 )
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.extensible_kv_cache import (
     ExtensibleKVCache,
     kv_cache_export_handle_types,
@@ -123,10 +127,14 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_kv_cache_layer_configs,
     init_attn_backend,
     init_kv_cache,
+    warn_if_kv_cache_dtype_recipe_unused,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
-from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cp_utils import (
+    check_attention_cp_compatibility,
+    prepare_dcp_local_seq_lens,
+)
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     ModelCudaGraphManager,
@@ -139,6 +147,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -176,6 +185,9 @@ from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_proce
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
+    maybe_reserve_topk_topp_workspace,
+)
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
@@ -183,6 +195,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -233,7 +246,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
         )
-        self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
@@ -294,7 +306,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.check_ep_fault = get_ep_all2all_manager().support_fault_tolerance
 
         # Decode context parallelism.
-        self.dcp_size = self.parallel_config.decode_context_parallel_size
+        self.dcp_size = self.parallel_config.max_dcp_size
         self.use_dcp = self.dcp_size > 1
         self.dcp_rank = get_dcp_group().rank_in_group if self.use_dcp else 0
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -345,6 +357,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
             )
+        # The speculator's draft early exit state, if it stops drafting early.
+        self.draft_early_exit: DraftEarlyExit | None = getattr(
+            self.speculator, "early_exit", None
+        )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -356,6 +372,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.supports_mm_inputs,
             cls=self.pcp_manager_cls,
         )
+        if self.speculator is not None:
+            # The speculator must share PCP partitioning before profile_run,
+            # which runs before the KV cache (and its block tables) exist.
+            self.speculator.pcp_manager = self.pcp_manager
 
         # Pooling models.
         self.is_pooling_model = self.model_config.runner_type == "pooling"
@@ -449,6 +469,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_config=self.vllm_config.model_config,
                 )
             log_layer_backends(self.model, self.vllm_config.model_config)
+            check_parallel_groups_used(self.model, self.parallel_config)
             if self.lora_config:
                 self.model = self.load_lora_model(
                     self.model, self.vllm_config, self.device
@@ -546,7 +567,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Speculative verification and seeded sampling use native top-k/top-p
             # masking even when target-only sampling uses FlashInfer's fused sampler.
             if current_platform.is_rocm() or current_platform.is_cuda():
-                from vllm.v1.sample.ops.topk_topp_sampler import (
+                from vllm.v1.worker.gpu.sample.topk_topp_sampler import (
                     register_top_k_top_p_warmups,
                 )
 
@@ -572,7 +593,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 wm_config = self.vllm_config.watermark_config
                 watermarker = create_watermarker(wm_config)
                 if self.speculative_config is not None:
-                    watermarker = create_speculative_target_watermarker(watermarker)
+                    watermarker = create_sampler_watermarker(
+                        watermarker, self.speculative_config.draft_sample_method
+                    )
                 self.sampler = GPUWatermarkSampler(
                     watermarker,
                     deduplicate_contexts=wm_config.deduplicate_contexts,
@@ -713,14 +736,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @functools.cached_property
     def main_stream(self) -> torch.cuda.Stream:
-        # Cache the current CUDA stream to avoid lookup overhead.
-        return torch.cuda.current_stream(self.device)
+        return current_stream()
 
     def get_encoder_timing_stats(self) -> dict[str, dict[str, float | int]]:
         encoder_runner = getattr(self.model_state, "encoder_runner", None)
         return encoder_runner.get_encoder_timing_stats() if encoder_runner else {}
 
     def get_kv_cache_layer_configs(self):
+        warn_if_kv_cache_dtype_recipe_unused(self.vllm_config)
         configs = get_kv_cache_layer_configs(self.vllm_config)
         # A draft running at DCP=1 under a DCP target keeps a replicated cache.
         if (
@@ -821,6 +844,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             additional_attn_cg_support=additional_attn_cg_support,
             copy_admitted_drafts_to_host=self.batch_sharder is not None,
         )
+        if self.adaptive_verification is not None and self.draft_early_exit is not None:
+            self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
         self.block_tables = BlockTables(
             block_sizes=[g.block_size for g in kv_cache_groups],
@@ -845,12 +870,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_cache_config,
             self.max_num_reqs,
         )
-        if self.speculator is not None:
-            self.speculator.pcp_manager = self.pcp_manager
         initialize_mamba_ssu_backend(
             self.vllm_config.mamba_config,
             self.kv_cache_config,
             use_replayssm=self.cache_config.use_replayssm,
+            device=self.device,
+            target_layer_names=target_attn_layer_names,
         )
         piecewise_capture_available = bool(
             is_breakable_cudagraph_enabled(self.vllm_config.compilation_config)
@@ -898,12 +923,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            # to its own attention support. A full draft graph cannot hold the
+            # PCP sparse indexer, so the draft runs eagerly on PCP (prefill)
+            # instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
-        allocate_fn = None
+        allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:
             allocate_fn = self.extensible_kv_cache.allocate
+        elif self.cache_config.kv_cache_host_pinned:
+            allocate_fn = alloc_registered_host_tensor
 
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
@@ -944,12 +976,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             # AuxOutput connector requires resolved kv_cache_config.
-            if self.vllm_config.aux_output_config.enabled:
-                if self.aux_output_connector is None:
-                    self.aux_output_connector = get_aux_output_connector(
-                        self.model, self.vllm_config
-                    )
-                self.aux_output_connector.initialize_output_storage(kv_cache_config)
+            if (connector := attach_aux_output_connector(self)) is not None:
+                connector.initialize_output_storage(kv_cache_config)
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -975,6 +1003,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn: bool = False,
         uniform_decode: bool = False,
         context_len: int = 0,
+        num_reqs: int | None = None,
         skip_eplb: bool = False,
         is_profile: bool = False,
         valid_dummy_state_slots: bool = False,
@@ -993,7 +1022,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # accounts for these slots, while dummy runs bypass the scheduler.
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
-        num_reqs = min(num_tokens, self.max_num_reqs)
+        requested_num_reqs = num_reqs
+        num_reqs = min(num_tokens, num_reqs or self.max_num_reqs, self.max_num_reqs)
         if uniform_decode:
             num_reqs = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
@@ -1060,6 +1090,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 skip_attn_for_dummy_run=skip_attn,
                 is_profile=is_profile,
                 context_len=context_len,
+                num_dummy_reqs=num_reqs if requested_num_reqs else None,
                 valid_dummy_state_slots=valid_dummy_state_slots,
                 randomize_inputs=randomize_inputs,
             )
@@ -1081,6 +1112,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing.forward_end()
 
+        # A partitioned profile ran only this rank's token shard, so restore the
+        # global extent before sampling and drafting, like a real step.
+        draft_hidden_states = hidden_states
+        if (
+            self.pcp_manager is not None
+            and input_batch.pcp is not None
+            and input_batch.pcp.global_num_tokens is not None
+            and hidden_states is not None
+        ):
+            hidden_states, aux_hidden_states, input_batch = (
+                self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
+            )
+
         # dummy run the eagle speculator's propose to ensure DP/EP sync.
         if self.speculator is not None:
             assert self.sampler is not None
@@ -1092,7 +1136,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 mm_inputs = [], all_false
 
-            spec_hidden_states = get_drafter_hidden_states(self.model, hidden_states)
+            spec_hidden_states = get_drafter_hidden_states(
+                self.model, draft_hidden_states
+            )
             if isinstance(self.sampler, GPUWatermarkSampler):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
@@ -1173,10 +1219,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def profile_run(self, randomize_inputs: bool = False) -> None:
         self.prepare_execution_memory()
-        if self.vllm_config.aux_output_config.enabled:
-            self.aux_output_connector = get_aux_output_connector(
-                self.model, self.vllm_config
-            )
+        attach_aux_output_connector(self)
         if self.supports_mm_inputs and self.is_first_pp_rank:
             mm_config = self.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -1258,18 +1301,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def recapture_model_state_graphs(self) -> None:
-        """Recapture the model state's graphs after a wake remapped memory."""
+        """Recapture the model state's graphs after a wake."""
         if not self.model_state_needs_cudagraph_capture():
             return
         self.model_state.clear_cudagraphs()
         self._capture_model_state_cudagraphs(profile_only=False)
 
     def _capture_model_state_cudagraphs(self, profile_only: bool) -> None:
-        with graph_capture(self.device) as context:
+        with (
+            graph_capture(self.device) as context,
+            capture_pool(
+                current_platform.get_global_graph_pool(), self.vllm_config
+            ) as pool,
+        ):
             self.model_state.capture_cudagraphs(
-                graph_pool=current_platform.get_global_graph_pool(),
-                stream=context.stream,
-                profile_only=profile_only,
+                graph_pool=pool, stream=context.stream, profile_only=profile_only
             )
 
     @torch.inference_mode()
@@ -1469,7 +1515,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_id, mrope_position_delta
                 )
             self.block_tables.append_block_ids(
-                req_index, new_req_data.block_ids, overwrite=True
+                req_index, new_req_data.packed_block_ids, overwrite=True
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -1641,9 +1687,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
-            is_padding[:num_tokens].fill_(False)
-            is_padding[num_tokens:].fill_(True)
+        is_padding[:num_tokens].fill_(False)
+        is_padding[num_tokens:].fill_(True)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
@@ -1908,7 +1953,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            sample_hidden_states = self.model_state.select_sample_hidden_states(
+                hidden_states, input_batch
+            )
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
@@ -1943,6 +1990,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                num_drafts=(
+                    self.draft_early_exit.num_drafted_per_req
+                    if self.draft_early_exit is not None
+                    else None
+                ),
             )
 
         if shard_metadata is not None:
@@ -1990,7 +2042,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             post_update_num_computed_tokens(
                 idx_mapping, self.req_states.num_computed_tokens.gpu, query_start_loc
             )
-        else:
+        elif not self.model_state.post_update_done(sampled_tokens):
             output_bin_counts = None
             if self.is_last_pp_rank:
                 assert self.sampler is not None
@@ -2032,6 +2084,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
@@ -2133,8 +2186,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
-            if self.observability_config.cudagraph_metrics:
-                cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
+            cudagraph_stats = make_cudagraph_stats(
+                batch_desc, num_toks, batch_req_state.decode_graph_eligible
+            )
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
@@ -2163,11 +2217,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No actual tokens to run. A dummy run for DP or memory profiling.
             # DP padding can exceed max_model_len; split so each dummy request
             # fits a block-table row (bounded by max_num_reqs).
+            # A graph's request count is its worst case; callers that time a
+            # batch shape ask for fewer requests and the rest stay padding.
             needed_num_reqs = max(
-                batch_desc.num_reqs or num_reqs,
+                num_dummy_reqs or batch_desc.num_reqs or num_reqs,
                 cdiv(batch_desc.num_tokens, self.max_model_len),
+                # Padding must still fit the graph's per-request query bound.
+                cdiv(
+                    batch_desc.num_tokens,
+                    batch_desc.max_query_len or batch_desc.num_tokens,
+                ),
             )
             dummy_num_reqs = min(needed_num_reqs, self.max_num_reqs)
+            partition_profile = (
+                self.pcp_manager is not None
+                and self.pcp_manager.should_partition_profile(is_profile)
+            )
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
                 batch_desc.num_tokens,
@@ -2185,13 +2250,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
                 is_padding=not is_profile,
+                # Only PCP memory profiling without MoE token gathering needs
+                # fresh prefills so each rank profiles its own token shard.
+                is_prefill=partition_profile,
+                num_reqs_after_padding=batch_desc.num_reqs,
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
                 input_batch.input_ids.random_(0, self.vocab_size)
             if self.pcp_manager is not None:
-                input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(
-                    input_batch
+                input_batch, dp_sync_state = (
+                    self.pcp_manager.prepare_inputs_for_capture_or_profile(
+                        input_batch, batch_desc, dp_sync_state
+                    )
                 )
             if skip_attn_for_dummy_run:
                 assert batch_desc.cg_mode != CUDAGraphMode.FULL, (
@@ -2338,7 +2409,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
         self.eplb.prepare_forward(
-            self.model_config, input_batch.num_tokens, ubatch_slices
+            self.model_config,
+            input_batch.num_tokens,
+            ubatch_slices,
+            input_batch.has_prefill,
         )
 
         self.step_timing.record_batch(
@@ -2375,6 +2449,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                query_start_loc_cpu=torch.from_numpy(
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
+                ),
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata
@@ -2557,10 +2634,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
-            pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
+            aux_hidden = (
+                (hidden_states, aux_hidden_states)
+                if aux_hidden_states is not None
+                else hidden_states
+            )
+            pending_aux_output = self.aux_output_connector.prepare_output(
+                input_batch, FieldCaptureContext(hidden_states=aux_hidden)
+            )
 
         num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
+            self._get_num_drafted_and_verified(input_batch, num_sampled)
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2577,8 +2661,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             row_bound_exceeded=row_bound_exceeded,
         )
 
-        # Collect KV transfer results now; finalize saves after the drafter runs.
-        defer_kv_finalize = self.speculator is not None
+        # Collect KV transfer results now; finalize saves after postprocess
+        # and the drafter run.
+        defer_kv_finalize = (
+            self.speculator is not None or self.model_state.postprocess_writes_kv
+        )
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(
             finished_req_ids, defer_finalize=defer_kv_finalize
         )
@@ -2654,6 +2741,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            if self.draft_early_exit is not None:
+                self.draft_early_exit.record_num_drafted(
+                    input_batch.idx_mapping, num_spec_tokens
+                )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
@@ -2674,14 +2765,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
 
-        if self.speculator is not None and self.kv_connector.requires_step_completion:
-            # The output copy was enqueued before the drafter's KV writes.
+        if defer_kv_finalize and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before postprocess and drafter KV writes.
             async_output.wait_for_stream(self.main_stream)
 
         return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, num_sampled: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Drafted and verified draft tokens per request.
 
@@ -2689,10 +2780,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
             return None, None
+        counts = self.model_state.take_draft_counts(input_batch)
+        if counts is not None:
+            return counts
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+        if self.speculator.num_drafted_per_req is not None:
+            # A slot past the drafts still counts if verification accepted it.
+            num_drafted = torch.minimum(
+                num_drafted,
+                torch.maximum(
+                    self.speculator.num_drafted_per_req[input_batch.idx_mapping],
+                    num_sampled - num_bonus_tokens,
+                ),
+            )
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
@@ -2711,6 +2814,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
         ec_connector_output = self.execute_model_state.ec_connector_output
+        cudagraph_stats = self.execute_model_state.cudagraph_stats
         self.execute_model_state = None
 
         # Post-step KV connector related operations.
@@ -2732,6 +2836,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_ids=input_batch.req_ids,
             kv_connector_output=kv_connector_output,
             ec_connector_output=ec_connector_output,
+            cudagraph_stats=cudagraph_stats,
         )
         async_output = AsyncPoolingOutput(
             model_runner_output=model_runner_output,
@@ -2801,6 +2906,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if speculator is not None:
             speculator.shutdown()
             self.speculator = None
+            self.draft_early_exit = None
         if hasattr(self, "model"):
             clear_layer_kv_caches(self.model.modules())
             remove_bytecode_hooks(self.model)

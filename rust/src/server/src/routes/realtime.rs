@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::error::sanitize_message;
 use crate::realtime::{
     RealtimeEnd, RealtimeError, RealtimeModel, RealtimeOutput, RealtimeText, RealtimeTranscription,
 };
@@ -195,7 +196,9 @@ impl Connection {
             }
             match serde_json::from_value(event) {
                 Ok(event) => self.handle(event).await?,
-                Err(error) => self.error(&error.to_string(), "processing_error").await?,
+                Err(error) => {
+                    self.error(&sanitize_message(&error.to_string()), "processing_error").await?
+                }
             }
         }
     }
@@ -251,7 +254,9 @@ impl Connection {
         let model = Arc::clone(&self.model);
         let transcription = match self.during(model.open(language, prompt)).await? {
             Ok(transcription) => transcription,
-            Err(error) => return self.error(&error.message, "processing_error").await,
+            Err(error) => {
+                return self.error(&sanitize_message(&error.message), "processing_error").await;
+            }
         };
         let mut generation = Generation {
             transcription,
@@ -317,7 +322,7 @@ impl Connection {
     /// A failure ends the transcription with one error event and no
     /// `transcription.done`.
     async fn failed(&mut self, error: RealtimeError) -> Result<(), Gone> {
-        self.error(&error.message, "processing_error").await
+        self.error(&sanitize_message(&error.message), "processing_error").await
     }
 
     /// Open a transcription, keeping the messages that arrive meanwhile and

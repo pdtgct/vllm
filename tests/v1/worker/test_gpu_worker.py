@@ -12,6 +12,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.config import ParallelConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -149,6 +150,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
+        model_share_engine=None,
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
@@ -378,12 +380,9 @@ def test_memory_profile_bounds_decode_logits_rows(monkeypatch, kv_cache_memory_b
         vllm_config=config,
         randomize_dummy_inputs=True,
         cache_config=SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes),
-        model_runner=SimpleNamespace(
-            profile_run=profile_run,
-            prepare_execution_memory=lambda: None,
-            model_memory_usage=0,
-        ),
+        model_runner=SimpleNamespace(profile_run=profile_run, model_memory_usage=0),
         init_snapshot=SimpleNamespace(free_memory=2),
+        _prepare_execution_memory=lambda: None,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
     )
     monkeypatch.setattr(gpu_worker, "maybe_apply_startup_plan", lambda _: None)
@@ -451,7 +450,6 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
         parallel_config=SimpleNamespace(),
         model_runner=SimpleNamespace(
             profile_run=lambda **kwargs: calls.append("profile_run"),
-            prepare_execution_memory=lambda: None,
             model_memory_usage=0,
             profile_cudagraph_memory=profile_cudagraph_memory,
         ),
@@ -459,6 +457,7 @@ def test_cudagraph_memory_profile_runs_only_when_applied(
             free_memory=80 * GiB_bytes, total_memory=80 * GiB_bytes
         ),
         requested_memory=72 * GiB_bytes,
+        _prepare_execution_memory=lambda: None,
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _reserve_dbo_workspaces=lambda: calls.append("reserve_dbo_workspaces"),
     )
@@ -778,6 +777,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         compilation_config=compilation_config,
         model_runner=SimpleNamespace(
+            model=None,
             is_pooling_model=False,
             maybe_remove_all_loras=lambda lora_config: None,
             lora_config=None,
@@ -785,6 +785,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
             model_state=SimpleNamespace(post_warmup=lambda: None),
         ),
+        model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 
@@ -977,6 +978,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
     whose storage does not move, so they are left as bound. A layer sharing one's
     KV (a DSpark draft) stays bound to it, while one sharing a device layer's KV
     follows the new view (#68561)."""
+    from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
     from vllm.v1.worker import extensible_kv_cache
     from vllm.v1.worker.gpu import attn_utils
 
@@ -1012,6 +1014,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
             committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_memory=lambda memory: memory,
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -1034,12 +1037,16 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         speculator=None,
         device=torch.device("cpu"),
         output_copy_stream=None,
-        kv_caches_by_layer={
-            "host": host,
-            "host_reader": host,
-            "device": old_device,
-            "device_reader": old_device,
-        },
+        kv_caches_by_layer=KVCacheViews(
+            {
+                "host": host,
+                "host_reader": host,
+                "device": old_device,
+                "device_reader": old_device,
+            },
+            KVCacheMemory((), (), (), {}),
+            (),
+        ),
     )
 
     extensible_kv_cache.extend_kv_cache(
@@ -1380,6 +1387,7 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
         load_config=SimpleNamespace(), model_config=None
     )
     runner.load_config = runner.vllm_config.load_config
+    runner.parallel_config = ParallelConfig()
     runner.lora_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.speculator = None

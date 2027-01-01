@@ -3,7 +3,10 @@
 
 use std::cell::OnceCell;
 
+use anyhow::bail;
+
 use super::super::*;
+use crate::frontend::{FrontendCommand, model_registry};
 
 #[test]
 fn serving_extension_receives_resolved_logging_config_and_shutdown() {
@@ -80,7 +83,7 @@ fn dry_run_accepts_a_renderer_only_the_extension_registers() {
         ])
         .unwrap();
         let config = match cli.command {
-            Command::Frontend(args) => args.into_config().unwrap(),
+            Command::Frontend(FrontendCommand::Frontend(args)) => args.into_config().unwrap(),
             _ => unreachable!(),
         };
         let mut registry = model_registry();
